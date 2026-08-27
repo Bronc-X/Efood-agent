@@ -1,0 +1,129 @@
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+import { OpportunitiesPage } from "../pages/OpportunitiesPage";
+import type { Opportunity } from "../types";
+
+afterEach(cleanup);
+
+
+function opportunity(overrides: Partial<Opportunity>): Opportunity {
+  return {
+    id: 1,
+    external_id: "HF-001",
+    source_code: "hefei",
+    title: "合肥市道路景观绿化提升工程",
+    region: "合肥市",
+    category: "工程建设",
+    amount: 28_600_000,
+    deadline: "2026-09-18T09:30:00+08:00",
+    source_url: "https://ggzy.hefei.gov.cn/notice/1",
+    published_at: "2026-08-24T17:20:00+08:00",
+    crawl_date: "2026-08-25",
+    collection_status: "complete",
+    collection_detail: {},
+    due_diligence_status: "completed",
+    due_diligence_result: {},
+    relevance_verdict: "matched",
+    screening_review_status: "pending",
+    status: "discovered",
+    notice_version: 1,
+    qualification: { overall: "met", items: [] },
+    financial: { recommendation: "needs_data", status: "insufficient_data" },
+    review_issues: [],
+    current_version: null,
+    final_approval: null,
+    created_at: "2026-08-24T00:00:00Z",
+    updated_at: "2026-08-24T00:00:00Z",
+    ...overrides,
+  };
+}
+
+
+test("opportunity center owns both source-agent search and manual notice intake", () => {
+  render(
+    <OpportunitiesPage
+      opportunities={[]}
+      role="collector"
+      agentRuns={[]}
+      onSelect={vi.fn()}
+      onImport={vi.fn()}
+      onRunAgent={vi.fn()}
+      runningAgent={false}
+    />,
+  );
+
+  expect(screen.getByText("检索 Agent")).toBeVisible();
+  expect(screen.getByRole("button", { name: "立即巡检" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /人工上传招标公告/ })).toBeVisible();
+});
+
+
+test("opportunity center groups by publication date and opens only the newest day", async () => {
+  const user = userEvent.setup();
+  render(
+    <OpportunitiesPage
+      opportunities={[
+        opportunity({ id: 2, external_id: "HF-NEW", title: "最新公告", published_at: "2026-08-24T17:20:00+08:00" }),
+        opportunity({ id: 1, external_id: "HF-OLD", title: "历史公告", published_at: "2026-08-23T17:20:00+08:00" }),
+      ]}
+      role="collector"
+      agentRuns={[]}
+      onSelect={vi.fn()}
+      onImport={vi.fn()}
+      onRunAgent={vi.fn()}
+      runningAgent={false}
+    />,
+  );
+
+  expect(screen.getByText("最新公告")).toBeVisible();
+  expect(screen.queryByText("历史公告")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: /2026年8月23日/ }));
+  expect(screen.getByText("历史公告")).toBeVisible();
+});
+
+
+test("opportunity center keeps undated notices after the newest publication day", () => {
+  render(
+    <OpportunitiesPage
+      opportunities={[
+        opportunity({ id: 2, title: "最新公告", published_at: "2026-08-25T17:20:00+08:00" }),
+        opportunity({ id: 3, title: "日期待补公告", published_at: null }),
+      ]}
+      role="collector"
+      agentRuns={[]}
+      onSelect={vi.fn()}
+      onImport={vi.fn()}
+      onRunAgent={vi.fn()}
+      runningAgent={false}
+    />,
+  );
+
+  expect(screen.getByText("最新公告")).toBeVisible();
+  expect(screen.queryByText("日期待补公告")).not.toBeInTheDocument();
+});
+
+
+test("opportunity center filters collection relevance diligence and workflow states", async () => {
+  const user = userEvent.setup();
+  render(
+    <OpportunitiesPage
+      opportunities={[
+        opportunity({ id: 1, title: "匹配项目", collection_status: "complete", relevance_verdict: "matched", due_diligence_status: "completed" }),
+        opportunity({ id: 2, title: "待关注项目", collection_status: "missing_tender_pdf", relevance_verdict: "uncertain", due_diligence_status: "needs_attention", status: "needs_data" }),
+      ]}
+      role="collector"
+      agentRuns={[]}
+      onSelect={vi.fn()}
+      onImport={vi.fn()}
+      onRunAgent={vi.fn()}
+      runningAgent={false}
+    />,
+  );
+
+  await user.selectOptions(screen.getByLabelText("采集状态"), "missing_tender_pdf");
+  expect(screen.getByText("待关注项目")).toBeVisible();
+  expect(screen.queryByText("匹配项目")).not.toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("相关性"), "matched");
+  expect(screen.getByText("当前筛选条件下没有招标机会")).toBeVisible();
+});
