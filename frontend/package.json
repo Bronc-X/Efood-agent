@@ -7,7 +7,9 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "test": "vitest run",
-    "test:baseline": "vitest run src/__tests__/dashboard-page.test.tsx src/__tests__/dashboard-layout-baseline.test.ts src/__tests__/evidence-management.test.tsx src/__tests__/evidence-folder-layout.test.ts src/__tests__/api-client.test.ts && (cd ../backend && ../.venv/bin/pytest -q tests/test_api.py -k 'enterprise_evidence_deletes_one_attachment_but_keeps_record_and_other_files or enterprise_evidence_delete_requires_admin_and_removes_record_files_and_tasks') && npm run build",
+    "test:baseline": "npm run test:baseline:frontend && npm run test:baseline:backend && npm run build",
+    "test:baseline:frontend": "vitest run src/__tests__/dashboard-page.test.tsx src/__tests__/dashboard-layout-baseline.test.ts src/__tests__/evidence-management.test.tsx src/__tests__/evidence-folder-layout.test.ts src/__tests__/api-client.test.ts",
+    "test:baseline:backend": "node scripts/run-backend-baseline.mjs",
     "test:watch": "vitest"
   },
   "dependencies": {
