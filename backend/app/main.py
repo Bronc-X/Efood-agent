@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile, status
@@ -51,6 +52,7 @@ from app.schemas import (
     ResultRequest,
     RevisionRequest,
     ScreeningReviewRequest,
+    SourceCollectionRequest,
 )
 from app.agents import (
     ModelGateway,
@@ -64,13 +66,19 @@ from app.agents import (
     parse_qualification_analysis,
 )
 from app.domain.services import assess_qualification, calculate_financial_assessment
+from app.due_diligence import is_citable_evidence
 from app.project_packages import (
     build_folder_manifest_hash,
+    execute_enterprise_evidence_ingestion,
     execute_project_package_analysis,
     execute_project_package_parse,
     read_project_folder,
 )
-from app.scanning import execute_source_scan, resume_agent_task
+from app.scanning import (
+    execute_scheduled_due_diligence,
+    execute_source_scan,
+    resume_agent_task,
+)
 from app.storage import build_object_storage
 from app.seed import seed_database
 from app.services import (
@@ -88,6 +96,15 @@ from app.services import (
 
 
 DEFAULT_UPLOAD_FILE_BYTES = 900 * 1024 * 1024
+
+
+def _uploaded_evidence_status(valid_until: datetime | None) -> str:
+    if valid_until is None:
+        return "valid"
+    normalized = valid_until
+    if normalized.tzinfo is None:
+        normalized = normalized.replace(tzinfo=timezone.utc)
+    return "expired" if normalized < datetime.now(timezone.utc) else "valid"
 
 
 def _evidence_attachments(metadata: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -133,6 +150,8 @@ def create_app(
     seed: bool | None = None,
     source_fetcher: Callable[[str], Awaitable[str]] | None = None,
     hefei_adapter: Any | None = None,
+    anhui_group_adapter: Any | None = None,
+    regional_adapters: dict[str, Any] | None = None,
     storage_root: str | Path | None = None,
     agent_dispatcher: Callable[[str, str], None] | None = None,
     agent_execution_mode: str | None = None,
@@ -143,6 +162,18 @@ def create_app(
     database = Database(db_url)
     scan_fetcher = source_fetcher or fetch_public_html
     object_storage = build_object_storage(storage_root)
+    if regional_adapters is None:
+        from app.regional_sources import (
+            REGIONAL_SOURCE_CONFIGS,
+            RegionalPortalAdapter,
+        )
+
+        active_regional_adapters = {
+            code: RegionalPortalAdapter(config)
+            for code, config in REGIONAL_SOURCE_CONFIGS.items()
+        }
+    else:
+        active_regional_adapters = regional_adapters
     gateway = model_gateway or ModelGateway(
         router=ModelRouter(
             external_endpoint=os.getenv("MODEL_GATEWAY_URL") or None,
@@ -225,6 +256,56 @@ def create_app(
                 "task_id": task.id,
                 "indexed_file_count": task.result.get("indexed_file_count", 0),
                 "manual_review_file_count": task.result.get("manual_review_file_count", 0),
+            },
+        )
+        db.commit()
+
+    def execute_enterprise_evidence_ingestion_task(
+        db: Session,
+        task: AgentTask,
+        item: EnterpriseEvidence,
+        actor: User,
+    ) -> None:
+        try:
+            execute_enterprise_evidence_ingestion(
+                db,
+                task,
+                item,
+                content_loader=lambda attachment: object_storage.get(str(attachment["storage_key"])),
+            )
+        except Exception as exc:
+            task.status = "failed"
+            task.next_step = "index_recovery"
+            task.error = str(exc) or exc.__class__.__name__
+            metadata = dict(item.metadata_json or {})
+            metadata["ingestion"] = {
+                **dict(metadata.get("ingestion") or {}),
+                "status": "failed",
+                "task_id": task.id,
+                "error": "自动索引失败，资料仍已通过并可按录入信息引用",
+            }
+            item.metadata_json = metadata
+            audit(
+                db,
+                "enterprise_evidence.ingestion_failed",
+                actor=actor,
+                entity_type="agent_task",
+                entity_id=task.id,
+                detail={"evidence_id": item.id, "error": task.error},
+            )
+            db.commit()
+            return
+        ingestion = dict((item.metadata_json or {}).get("ingestion") or {})
+        audit(
+            db,
+            "enterprise_evidence.ingestion_completed",
+            actor=actor,
+            entity_type="enterprise_evidence",
+            entity_id=str(item.id),
+            detail={
+                "task_id": task.id,
+                "ingestion_status": ingestion.get("status"),
+                "indexed_file_count": ingestion.get("indexed_file_count", 0),
             },
         )
         db.commit()
@@ -449,7 +530,13 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict:
-        return {"status": "ok", "service": "zhonghui-bid-agent"}
+        from app.native_http import native_fetcher_status
+
+        return {
+            "status": "ok",
+            "service": "zhonghui-bid-agent",
+            "public_fetcher": native_fetcher_status(),
+        }
 
     @app.get("/api/admin/model-gateway")
     def model_gateway_status(
@@ -617,6 +704,64 @@ def create_app(
             )
         ).all()
         return [serialize_opportunity(db, item) for item in items]
+
+    @app.get("/api/opportunities/model-status")
+    def opportunity_model_status(
+        user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    ) -> dict:
+        del user
+        configuration = gateway.configuration_status()
+        running = db.scalar(
+            select(func.count(AgentTask.id)).where(
+                AgentTask.agent_type.in_(
+                    {"scheduled_due_diligence", "opportunity_due_diligence"}
+                ),
+                AgentTask.status.in_({"queued", "running"}),
+            )
+        ) or 0
+        pending = db.scalar(
+            select(func.count(Opportunity.id)).where(
+                Opportunity.due_diligence_status.in_({"pending", "failed"})
+            )
+        ) or 0
+        latest = db.scalar(
+            select(ModelCallAudit)
+            .where(
+                ModelCallAudit.purpose.in_(
+                    {"connectivity", "notice_analysis", "qualification_analysis"}
+                )
+            )
+            .order_by(ModelCallAudit.created_at.desc(), ModelCallAudit.id.desc())
+        )
+        latest_connectivity = db.scalar(
+            select(ModelCallAudit)
+            .where(ModelCallAudit.purpose == "connectivity")
+            .order_by(ModelCallAudit.created_at.desc(), ModelCallAudit.id.desc())
+        )
+        if running:
+            runtime_status = "running"
+        elif latest_connectivity is not None and not latest_connectivity.success:
+            runtime_status = "connection_failed"
+        elif latest_connectivity is not None:
+            runtime_status = "connected"
+        elif latest is not None and latest.success:
+            runtime_status = "connected"
+        elif latest is not None:
+            runtime_status = "connection_failed"
+        elif configuration["configured"]:
+            runtime_status = "configured_unverified"
+        else:
+            runtime_status = "not_configured"
+        return {
+            **configuration,
+            "status": runtime_status,
+            "running_tasks": int(running),
+            "pending_opportunities": int(pending),
+            "last_call_at": latest.created_at.isoformat() if latest else None,
+            "last_call_success": latest.success if latest else None,
+            "last_route": latest.route if latest else None,
+            "last_purpose": latest.purpose if latest else None,
+        }
 
     @app.get("/api/opportunities/{opportunity_id}")
     def opportunity_detail(
@@ -796,6 +941,155 @@ def create_app(
         db.commit()
         return serialize_opportunity(db, item)
 
+    @app.post("/api/opportunities/source-collection", status_code=status.HTTP_201_CREATED)
+    async def collect_opportunity_source(
+        payload: SourceCollectionRequest,
+        actor: User = Depends(require_roles("collector", "admin")),
+        db: Session = Depends(get_db),
+    ) -> dict:
+        from app.anhui_group import (
+            AnhuiGroupAdapter,
+            AnhuiGroupCollectionError,
+            DETAIL_PATH,
+            collect_anhui_group_notices,
+            normalize_anhui_group_url,
+        )
+        from app.hefei import (
+            HefeiAdapter,
+            HefeiCollectionError,
+            collect_hefei_notices,
+            normalize_hefei_source_url,
+        )
+        from app.regional_sources import (
+            RegionalPortalAdapter,
+            RegionalSourceError,
+            collect_regional_notices,
+            config_for_source_url,
+            normalize_regional_source_url,
+        )
+
+        raw_url = payload.source_url.strip()
+        hostname = (urlparse(raw_url).hostname or "").lower().rstrip(".")
+        source_code: str
+        regional_config = None
+        if hostname == "www.ahggzyjt.com":
+            try:
+                source_url = normalize_anhui_group_url(raw_url)
+            except AnhuiGroupCollectionError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            source_code = "ahggzyjt"
+        elif hostname == "ggzy.hefei.gov.cn":
+            try:
+                source_url = normalize_hefei_source_url(raw_url)
+            except HefeiCollectionError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            source_code = "hefei"
+        else:
+            try:
+                regional_config = config_for_source_url(raw_url)
+                source_url = normalize_regional_source_url(raw_url, regional_config)
+            except RegionalSourceError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            source_code = regional_config.code
+
+        match = DETAIL_PATH.match(urlparse(source_url).path) if source_code == "ahggzyjt" else None
+        target_date = payload.target_date
+        if target_date is None and match:
+            target_date = datetime.strptime(match.group("day"), "%Y%m%d").date()
+        if target_date is None:
+            day_match = re.search(r"(?<!\d)(20\d{6})(?!\d)", urlparse(source_url).path)
+            if day_match:
+                target_date = datetime.strptime(day_match.group(1), "%Y%m%d").date()
+        if target_date is None:
+            target_date = (datetime.now().astimezone() - timedelta(days=1)).date()
+        task = AgentTask(
+            agent_type="source_scan",
+            status="running",
+            completed_steps=[],
+            next_step=f"collect:{source_code}",
+            payload={
+                "mode": "manual_source_collect",
+                "target_date": target_date.isoformat(),
+                "source_url": source_url,
+            },
+            result={},
+        )
+        db.add(task)
+        db.flush()
+        db.commit()
+        try:
+            if source_code == "ahggzyjt":
+                summary = await collect_anhui_group_notices(
+                    db,
+                    adapter=anhui_group_adapter or AnhuiGroupAdapter(seed_url=source_url),
+                    storage=object_storage,
+                    target_date=target_date,
+                    source_url=source_url,
+                )
+            elif source_code == "hefei":
+                summary = await collect_hefei_notices(
+                    db,
+                    adapter=hefei_adapter or HefeiAdapter(),
+                    storage=object_storage,
+                    target_date=target_date,
+                )
+            else:
+                assert regional_config is not None
+                summary = await collect_regional_notices(
+                    db,
+                    config=regional_config,
+                    adapter=(
+                        active_regional_adapters.get(source_code)
+                        or RegionalPortalAdapter(regional_config, seed_url=source_url)
+                    ),
+                    storage=object_storage,
+                    target_date=target_date,
+                    source_url=source_url,
+                )
+        except Exception as exc:
+            task.status = "failed"
+            task.next_step = "source_recovery"
+            task.error = str(exc) or exc.__class__.__name__
+            task.result = {
+                "target_date": target_date.isoformat(),
+                "source_url": source_url,
+                "message": "人工信源采集失败，已转入人工待办",
+            }
+            audit(
+                db,
+                "agent.manual_source_collection_failed",
+                actor=actor,
+                entity_type="agent_task",
+                entity_id=task.id,
+                detail={"source": source_code, "error": task.error},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=502, detail="信源抓取失败，任务已保留供人工恢复"
+            ) from exc
+        task.status = "waiting_human"
+        task.next_step = "scheduled_due_diligence_0910"
+        task.completed_steps = [f"collect:{source_code}"]
+        task.result = {
+            **summary.as_dict(),
+            "source_url": source_url,
+            "message": "公告和招标文件已入库，等待 09:10 自动尽调",
+        }
+        audit(
+            db,
+            "agent.manual_source_collection_completed",
+            actor=actor,
+            entity_type="agent_task",
+            entity_id=task.id,
+            detail={
+                "source": source_code,
+                "target_date": target_date.isoformat(),
+                "total": summary.total,
+            },
+        )
+        db.commit()
+        return serialize_agent(task)
+
     @app.get("/api/opportunities/{opportunity_id}/files/{attachment_id}")
     def download_opportunity_file(
         opportunity_id: int,
@@ -864,12 +1158,6 @@ def create_app(
     ) -> dict:
         item = get_opportunity(opportunity_id, db)
         require_status(item, "ready_for_decision")
-        recommendation = (item.financial_assessment or {}).get("recommendation")
-        if payload.approve and recommendation != "recommend" and not payload.reason.strip():
-            raise HTTPException(
-                status_code=422,
-                detail="越过 AI 不建议投或资料不足结论时必须填写理由",
-            )
         item.status = "material_confirmation" if payload.approve else "archived"
         record_approval(db, item, actor, "bid", payload.approve, payload.reason)
         audit(db, "workflow.bid_approved" if payload.approve else "workflow.bid_rejected", actor=actor, entity_type="opportunity", entity_id=str(item.id), detail={"reason": payload.reason})
@@ -903,7 +1191,6 @@ def create_app(
             "title": item.title,
             "notes": payload.notes,
             "qualification": item.qualification_items,
-            "financial": item.financial_assessment,
             "notice_analysis": item.ai_analysis,
             "notice_document_context": opportunity_document_context(item),
             "enterprise_evidence": [
@@ -916,13 +1203,13 @@ def create_app(
                     "ai_analysis": (evidence.metadata_json or {}).get("ai_analysis"),
                 }
                 for evidence in db.scalars(select(EnterpriseEvidence)).all()
+                if is_citable_evidence(evidence)
             ],
         }
         sent_fields = [
             "title",
             "notes",
             "qualification",
-            "financial",
             "notice_analysis",
             "notice_document_context",
             "enterprise_evidence",
@@ -1207,6 +1494,7 @@ def create_app(
                 "source": enterprise_item.source_file or f"企业资料 #{enterprise_item.id}",
             }
             for enterprise_item in enterprise_items
+            if is_citable_evidence(enterprise_item)
         ]
         result = assess_qualification(
             requirements=[requirement.model_dump() for requirement in payload.requirements],
@@ -1284,14 +1572,27 @@ def create_app(
         actor: User = Depends(require_roles("admin")),
         db: Session = Depends(get_db),
     ) -> dict:
+        metadata = dict(payload.metadata)
+        for generated_field in (
+            "agent_review",
+            "auto_approval",
+            "attachments",
+            "storage_key",
+            "original_filename",
+            "relative_path",
+            "content_type",
+            "size",
+            "sha256",
+        ):
+            metadata.pop(generated_field, None)
         item = EnterpriseEvidence(
             evidence_type=payload.evidence_type,
             name=payload.name,
             reference_no=payload.reference_no,
             valid_until=payload.valid_until,
-            status=payload.status,
+            status="expired" if payload.status == "expired" else "needs_review",
             source_file=payload.source_file,
-            metadata_json=payload.metadata,
+            metadata_json=metadata,
         )
         db.add(item)
         db.flush()
@@ -1316,13 +1617,38 @@ def create_app(
         item = db.get(EnterpriseEvidence, evidence_id)
         if item is None:
             raise HTTPException(status_code=404, detail="未找到该企业资料")
+        current_metadata = dict(item.metadata_json or {})
+        metadata = dict(payload.metadata)
+        metadata.pop("agent_review", None)
+        for generated_field in (
+            "auto_approval",
+            "attachments",
+            "storage_key",
+            "original_filename",
+            "relative_path",
+            "content_type",
+            "size",
+            "sha256",
+            "ingestion",
+            "ai_analysis",
+        ):
+            if generated_field in current_metadata:
+                metadata[generated_field] = current_metadata[generated_field]
+            else:
+                metadata.pop(generated_field, None)
         item.evidence_type = payload.evidence_type
         item.name = payload.name
         item.reference_no = payload.reference_no
         item.valid_until = payload.valid_until
-        item.status = payload.status
+        item.status = (
+            "expired"
+            if payload.status == "expired"
+            else _uploaded_evidence_status(payload.valid_until)
+            if dict(current_metadata.get("auto_approval") or {}).get("status") == "approved"
+            else "needs_review"
+        )
         item.source_file = payload.source_file
-        item.metadata_json = payload.metadata
+        item.metadata_json = metadata
         audit(
             db,
             "enterprise_evidence.updated",
@@ -1393,7 +1719,22 @@ def create_app(
             request = EnterpriseEvidenceRequest.model_validate_json(payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="项目资料包信息无效") from exc
-        if request.metadata.get("record_kind") != "project_package":
+        request_metadata = dict(request.metadata)
+        for generated_field in (
+            "agent_review",
+            "auto_approval",
+            "attachments",
+            "storage_key",
+            "original_filename",
+            "relative_path",
+            "content_type",
+            "size",
+            "sha256",
+            "ingestion",
+            "ai_analysis",
+        ):
+            request_metadata.pop(generated_field, None)
+        if request_metadata.get("record_kind") != "project_package":
             raise HTTPException(status_code=422, detail="资料类型不是项目资料包")
         if not file:
             raise HTTPException(status_code=422, detail="请选择完整项目文件夹")
@@ -1456,9 +1797,9 @@ def create_app(
                 name=request.name,
                 reference_no=request.reference_no,
                 valid_until=request.valid_until,
-                status=request.status,
+                status=_uploaded_evidence_status(request.valid_until),
                 source_file=request.source_file,
-                metadata_json=request.metadata,
+                metadata_json=request_metadata,
             )
             db.add(item)
             db.flush()
@@ -1473,7 +1814,7 @@ def create_app(
             item.name = request.name
             item.reference_no = request.reference_no
             item.valid_until = request.valid_until
-            item.status = request.status
+            item.status = _uploaded_evidence_status(request.valid_until)
             item.source_file = request.source_file
             event_name = "enterprise_project_package.folder_replaced"
 
@@ -1493,6 +1834,7 @@ def create_app(
                     "sha256": stored.sha256,
                     "parse_status": "queued",
                     "parse_error": None,
+                    "reference_status": "uploaded",
                 }
             )
 
@@ -1514,8 +1856,9 @@ def create_app(
         db.flush()
         latest = attachments[-1]
         item.source_file = folder_name
+        auto_approved_at = datetime.now(timezone.utc).isoformat()
         item.metadata_json = {
-            **request.metadata,
+            **request_metadata,
             "record_kind": "project_package",
             "attachments": attachments,
             "storage_key": latest["storage_key"],
@@ -1534,6 +1877,11 @@ def create_app(
                 "status": "queued",
                 "task_id": task.id,
             },
+            "auto_approval": {
+                "status": "approved",
+                "approved_at": auto_approved_at,
+                "reason": "人工上传成功后自动通过，无需审核",
+            },
         }
         audit(
             db,
@@ -1546,6 +1894,7 @@ def create_app(
                 "file_count": len(attachments),
                 "manifest_hash": manifest_hash,
                 "task_id": task.id,
+                "auto_approved": True,
             },
         )
 
@@ -1638,14 +1987,20 @@ def create_app(
                     "content_type": content_type,
                     "size": stored.size,
                     "sha256": stored.sha256,
+                    "parse_status": "queued",
+                    "parse_error": None,
+                    "reference_status": "uploaded",
                 }
             )
 
         attachments.extend(new_attachments)
         latest = new_attachments[-1]
         item.source_file = str(latest["original_filename"])
+        item.status = _uploaded_evidence_status(item.valid_until)
+        metadata = dict(item.metadata_json or {})
+        metadata.pop("agent_review", None)
         item.metadata_json = {
-            **(item.metadata_json or {}),
+            **metadata,
             "attachments": attachments,
             "storage_key": latest["storage_key"],
             "original_filename": latest["original_filename"],
@@ -1653,7 +2008,29 @@ def create_app(
             "content_type": latest["content_type"],
             "size": latest["size"],
             "sha256": latest["sha256"],
+            "auto_approval": {
+                "status": "approved",
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+                "reason": "人工上传成功后自动通过，无需审核",
+            },
         }
+        task = AgentTask(
+            agent_type="enterprise_evidence_index",
+            status="queued",
+            completed_steps=[],
+            next_step="inventory",
+            payload={"evidence_id": item.id},
+            result={},
+        )
+        db.add(task)
+        db.flush()
+        metadata = dict(item.metadata_json or {})
+        metadata["ingestion"] = {
+            "status": "queued",
+            "file_count": len(attachments),
+            "task_id": task.id,
+        }
+        item.metadata_json = metadata
         audit(
             db,
             "enterprise_evidence.file_uploaded",
@@ -1662,6 +2039,8 @@ def create_app(
             entity_id=str(item.id),
             detail={
                 "count": len(new_attachments),
+                "index_task_id": task.id,
+                "auto_approved": True,
                 "files": [
                     {
                         "id": attachment["id"],
@@ -1674,7 +2053,35 @@ def create_app(
                 ],
             },
         )
-        db.commit()
+        if execution_mode == "celery":
+            db.commit()
+            try:
+                from app.tasks import index_enterprise_evidence
+
+                index_enterprise_evidence.delay(task.id)
+            except Exception as exc:
+                task.status = "failed"
+                task.next_step = "queue_dispatch"
+                task.error = str(exc) or exc.__class__.__name__
+                metadata = dict(item.metadata_json or {})
+                metadata["ingestion"] = {
+                    **dict(metadata.get("ingestion") or {}),
+                    "status": "failed",
+                    "error": "自动索引任务暂不可用，资料仍已自动通过",
+                }
+                item.metadata_json = metadata
+                audit(
+                    db,
+                    "agent.queue_dispatch_failed",
+                    actor=actor,
+                    entity_type="agent_task",
+                    entity_id=task.id,
+                    detail={"error": task.error, "evidence_id": item.id},
+                )
+                db.commit()
+            return serialize_evidence(item)
+
+        execute_enterprise_evidence_ingestion_task(db, task, item, actor)
         return serialize_evidence(item)
 
     def download_attachment(attachment: dict[str, Any]) -> StreamingResponse:
@@ -1759,8 +2166,26 @@ def create_app(
                 if field in latest:
                     metadata[field] = latest[field]
             item.source_file = str(latest.get("original_filename") or "")
+            item.status = _uploaded_evidence_status(item.valid_until)
+            metadata["auto_approval"] = {
+                "status": "approved",
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+                "reason": "保留附件后自动通过，无需审核",
+            }
+            metadata["ingestion"] = {
+                "status": "queued",
+                "file_count": len(remaining),
+            }
         else:
             item.source_file = ""
+            item.status = "needs_review"
+            metadata.pop("auto_approval", None)
+            metadata["ingestion"] = {
+                "status": "empty",
+                "file_count": 0,
+                "error": "已无上传附件",
+            }
+        metadata.pop("agent_review", None)
         item.metadata_json = metadata
         audit(
             db,
@@ -1774,7 +2199,45 @@ def create_app(
                 "remaining_count": len(remaining),
             },
         )
-        db.commit()
+        if remaining:
+            task = AgentTask(
+                agent_type="enterprise_evidence_index",
+                status="queued",
+                completed_steps=[],
+                next_step="inventory",
+                payload={"evidence_id": item.id},
+                result={},
+            )
+            db.add(task)
+            db.flush()
+            metadata = dict(item.metadata_json or {})
+            metadata["ingestion"] = {
+                **dict(metadata.get("ingestion") or {}),
+                "task_id": task.id,
+            }
+            item.metadata_json = metadata
+            if execution_mode == "celery":
+                db.commit()
+                try:
+                    from app.tasks import index_enterprise_evidence
+
+                    index_enterprise_evidence.delay(task.id)
+                except Exception as exc:
+                    task.status = "failed"
+                    task.next_step = "queue_dispatch"
+                    task.error = str(exc) or exc.__class__.__name__
+                    metadata = dict(item.metadata_json or {})
+                    metadata["ingestion"] = {
+                        **dict(metadata.get("ingestion") or {}),
+                        "status": "failed",
+                        "error": "自动索引任务暂不可用，资料仍已自动通过",
+                    }
+                    item.metadata_json = metadata
+                    db.commit()
+            else:
+                execute_enterprise_evidence_ingestion_task(db, task, item, actor)
+        else:
+            db.commit()
         return serialize_evidence(item)
 
     @app.get("/api/enterprise/evidence/{evidence_id}/file")
@@ -1797,7 +2260,9 @@ def create_app(
         user: User = Depends(get_current_user), db: Session = Depends(get_db)
     ) -> list[dict]:
         del user
-        items = db.scalars(select(Source).order_by(Source.name)).all()
+        items = db.scalars(
+            select(Source).where(Source.enabled.is_(True)).order_by(Source.name)
+        ).all()
         return [
             {"code": item.code, "name": item.name, "base_url": item.base_url, "enabled": item.enabled, "health": item.health, "last_run_at": item.last_run_at.isoformat() if item.last_run_at else None, "notice_count": item.notice_count, "crawl_interval_minutes": item.crawl_interval_minutes}
             for item in items
@@ -1818,7 +2283,7 @@ def create_app(
             "incremental"
             if source_fetcher is not None
             and (payload is None or payload.target_date is None)
-            else "daily"
+            else "daily_collect"
         )
         task = AgentTask(
             agent_type="source_scan",
@@ -1867,7 +2332,11 @@ def create_app(
             fetcher=scan_fetcher,
             actor=actor,
             hefei_adapter=hefei_adapter,
+            anhui_group_adapter=anhui_group_adapter,
+            regional_adapters=active_regional_adapters,
             storage=object_storage,
+            model_gateway=gateway,
+            model_data_classification=model_data_classification,
         )
         return serialize_agent(task)
 
@@ -1899,6 +2368,10 @@ def create_app(
                     from app.tasks import parse_project_package
 
                     parse_project_package.delay(task.id)
+                elif task.agent_type == "scheduled_due_diligence":
+                    from app.tasks import run_due_diligence
+
+                    run_due_diligence.delay(task.id)
                 else:
                     dispatch_agent_task(str((task.payload or {}).get("mode", "incremental")), task.id)
             except Exception as exc:
@@ -1921,6 +2394,15 @@ def create_app(
             return serialize_agent(task)
         if task.agent_type == "project_package_parse":
             execute_project_package_task(db, task, actor)
+        elif task.agent_type == "scheduled_due_diligence":
+            execute_scheduled_due_diligence(
+                db,
+                task,
+                storage=object_storage,
+                actor=actor,
+                model_gateway=gateway,
+                model_data_classification=model_data_classification,
+            )
         else:
             await execute_source_scan(
                 db,
@@ -1928,7 +2410,11 @@ def create_app(
                 fetcher=scan_fetcher,
                 actor=actor,
                 hefei_adapter=hefei_adapter,
+                anhui_group_adapter=anhui_group_adapter,
+                regional_adapters=active_regional_adapters,
                 storage=object_storage,
+                model_gateway=gateway,
+                model_data_classification=model_data_classification,
             )
         return serialize_agent(task)
 
@@ -2089,16 +2575,6 @@ def apply_screening_review(
     if action not in {"follow_up", "ignore"}:
         raise HTTPException(status_code=422, detail="人工审阅操作无效")
     cleaned_reason = reason.strip()
-    conflicts = (
-        opportunity.relevance_verdict == "uncertain"
-        or (action == "follow_up" and opportunity.relevance_verdict == "not_matched")
-        or (action == "ignore" and opportunity.relevance_verdict == "matched")
-    )
-    if conflicts and not cleaned_reason:
-        raise HTTPException(
-            status_code=422,
-            detail="审阅结论与 Agent 结论相反或不确定时必须填写理由",
-        )
     if action == "follow_up" and opportunity.qualification_overall == "not_met":
         raise HTTPException(
             status_code=409,

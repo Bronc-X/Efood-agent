@@ -7,6 +7,7 @@ from io import BytesIO
 import pytest
 from docx import Document
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 
 def build_client(
@@ -17,6 +18,8 @@ def build_client(
     agent_dispatcher=None,
     agent_execution_mode=None,
     model_gateway=None,
+    anhui_group_adapter=None,
+    regional_adapters=None,
 ) -> TestClient:
     try:
         create_app = import_module("app.main").create_app
@@ -36,8 +39,231 @@ def build_client(
         kwargs["agent_execution_mode"] = agent_execution_mode
     if model_gateway is not None:
         kwargs["model_gateway"] = model_gateway
+    if anhui_group_adapter is not None:
+        kwargs["anhui_group_adapter"] = anhui_group_adapter
+    if regional_adapters is not None:
+        kwargs["regional_adapters"] = regional_adapters
     app = create_app(**kwargs)
     return TestClient(app)
+
+
+def docx_bytes(text: str) -> bytes:
+    document = Document()
+    document.add_paragraph(text)
+    stream = BytesIO()
+    document.save(stream)
+    return stream.getvalue()
+
+
+def xlsx_bytes(value: str) -> bytes:
+    workbook = Workbook()
+    workbook.active.append([value])
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
+
+
+def test_opportunity_center_exposes_safe_model_runtime_status(tmp_path):
+    class ConfiguredGateway:
+        def configuration_status(self):
+            return {
+                "configured": True,
+                "endpoint": "gateway.example.cn",
+                "model": "gpt-5.6-terra",
+            }
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        model_gateway=ConfiguredGateway(),
+    ) as client:
+        collector = login(client, "neiqin")
+
+        response = client.get("/api/opportunities/model-status", headers=collector)
+
+        assert response.status_code == 200
+        assert set(response.json()) == {
+            "configured",
+            "endpoint",
+            "model",
+            "status",
+            "running_tasks",
+            "pending_opportunities",
+            "last_call_at",
+            "last_call_success",
+            "last_route",
+            "last_purpose",
+        }
+        assert "api_key" not in response.text.lower()
+        assert response.json()["status"] == "configured_unverified"
+        assert response.json()["last_call_at"] is None
+
+
+def test_collector_can_submit_anhui_group_source_url_for_collection(tmp_path):
+    hefei = import_module("app.hefei")
+    target = __import__("datetime").date(2026, 9, 14)
+    detail_url = (
+        "https://www.ahggzyjt.com/jiaoyxx/020001/020001003/20260914/"
+        "5257d1f4-725a-488c-add6-f9b57a02cbe6.html"
+    )
+
+    class FakeAdapter:
+        async def notices_from_url(self, source_url, *, target_date):
+            assert source_url == detail_url
+            assert target_date == target
+            return [
+                hefei.HefeiNotice(
+                    external_id="5257d1f4-725a-488c-add6-f9b57a02cbe6",
+                    title="安徽道路绿化工程",
+                    region="安徽省",
+                    project_number="AH-001",
+                    published_at=hefei.datetime(2026, 9, 14, tzinfo=hefei.SHANGHAI),
+                    source_url=detail_url,
+                )
+            ]
+
+        async def fetch_detail(self, _notice):
+            return hefei.HefeiDetail(
+                html_snapshot="<main>安徽道路绿化工程</main>",
+                text="安徽道路绿化工程",
+                project_number="AH-001",
+                tenderer="安徽建设单位",
+                location="安徽省合肥市",
+                amount=20_000_000,
+                deadline=None,
+                scope="道路绿化",
+                qualification_text="企业须具备类似项目业绩。",
+                evaluation_criteria_text="企业荣誉和人员证书参与评分。",
+                attachments=[
+                    hefei.HefeiAttachment(
+                        "招标文件.pdf",
+                        "https://www.ahggzyjt.com/download/tender.pdf",
+                        "tender-1",
+                    )
+                ],
+            )
+
+        async def download_pdf(self, _attachment):
+            return b"%PDF-1.4\nvalid"
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        anhui_group_adapter=FakeAdapter(),
+    ) as client:
+        collector = login(client, "neiqin")
+        writer = login(client, "bianzhi")
+        forbidden = client.post(
+            "/api/opportunities/source-collection",
+            headers=writer,
+            json={"source_url": detail_url},
+        )
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": detail_url},
+        )
+
+        assert forbidden.status_code == 403
+        assert response.status_code == 201
+        assert response.json()["next_step"] == "scheduled_due_diligence_0910"
+        opportunities = client.get("/api/opportunities", headers=collector).json()
+        imported = next(
+            item for item in opportunities if item["source_code"] == "ahggzyjt"
+        )
+        assert imported["due_diligence_status"] == "pending"
+        assert imported["collection_status"] == "complete"
+
+
+def test_collector_can_submit_maanshan_source_url_for_collection(tmp_path):
+    hefei = import_module("app.hefei")
+    source_url = (
+        "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/trade_info.html"
+    )
+    detail_url = (
+        "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/20260915/notice-1.html"
+    )
+
+    class FakeAdapter:
+        async def notices_from_url(self, received_url, *, target_date):
+            assert received_url == source_url
+            assert target_date.isoformat() == "2026-09-15"
+            return [
+                hefei.HefeiNotice(
+                    external_id="notice-1",
+                    title="马鞍山市道路绿化工程",
+                    region="马鞍山市",
+                    project_number="MAS-001",
+                    published_at=hefei.datetime(
+                        2026, 9, 15, tzinfo=hefei.SHANGHAI
+                    ),
+                    source_url=detail_url,
+                )
+            ]
+
+        async def fetch_detail(self, _notice):
+            return hefei.HefeiDetail(
+                html_snapshot="<main>马鞍山市道路绿化工程</main>",
+                text="马鞍山市道路绿化工程",
+                project_number="MAS-001",
+                tenderer="马鞍山建设单位",
+                location="马鞍山市",
+                amount=20_000_000,
+                deadline=None,
+                scope="道路绿化",
+                qualification_text="企业须具备类似项目业绩。",
+                evaluation_criteria_text="企业荣誉和人员证书参与评分。",
+                attachments=[],
+            )
+
+        async def download_pdf(self, _attachment):
+            raise AssertionError("没有附件时不应下载")
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        regional_adapters={"maanshan": FakeAdapter()},
+    ) as client:
+        collector = login(client, "neiqin")
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": source_url, "target_date": "2026-09-15"},
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["completed_steps"] == ["collect:maanshan"]
+        opportunities = client.get("/api/opportunities", headers=collector).json()
+        assert any(item["source_code"] == "maanshan" for item in opportunities)
+
+
+def test_manual_source_collection_rejects_unregistered_domain(tmp_path):
+    with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": "https://example.com/tender/list.html"},
+        )
+
+        assert response.status_code == 422
+        assert "暂不支持该信源" in response.json()["detail"]
+
+
+def test_source_registry_exposes_five_daily_collection_sources(tmp_path):
+    with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        sources = client.get("/api/sources", headers=collector).json()
+
+        assert {source["code"] for source in sources} == {
+            "hefei",
+            "ahggzyjt",
+            "maanshan",
+            "luan",
+            "chuzhou",
+        }
+        assert all(source["crawl_interval_minutes"] == 1440 for source in sources)
 
 
 def login(client: TestClient, username: str) -> dict[str, str]:
@@ -200,7 +426,7 @@ def test_opportunity_api_exposes_collection_fields_and_filters_without_breaking_
         assert [candidate["id"] for candidate in filtered.json()] == [item["id"]]
 
 
-def test_screening_review_requires_reason_for_conflict_or_uncertain_and_respects_qualification(tmp_path):
+def test_screening_review_is_independent_of_relevance_and_respects_qualification(tmp_path):
     from sqlalchemy import select
 
     from app.database import Database
@@ -213,31 +439,22 @@ def test_screening_review_requires_reason_for_conflict_or_uncertain_and_respects
         database = Database(database_url)
         with database.session() as db:
             item = db.get(Opportunity, opportunity_id)
-            item.relevance_verdict = "uncertain"
             item.due_diligence_status = "completed"
             item.qualification_overall = "insufficient_data"
             db.commit()
 
-        missing_reason = client.post(
+        accepted = client.post(
             f"/api/opportunities/{opportunity_id}/screening-review",
             headers=collector,
             json={"action": "follow_up", "reason": ""},
         )
-        accepted = client.post(
-            f"/api/opportunities/{opportunity_id}/screening-review",
-            headers=collector,
-            json={"action": "follow_up", "reason": "现场范围包含景观绿化，继续补证"},
-        )
 
-        assert missing_reason.status_code == 422
-        assert "理由" in missing_reason.json()["detail"]
         assert accepted.status_code == 200
         assert accepted.json()["status"] == "needs_data"
         assert accepted.json()["screening_review_status"] == "follow_up"
 
         with database.session() as db:
             item = db.get(Opportunity, opportunity_id)
-            item.relevance_verdict = "not_matched"
             item.qualification_overall = "not_met"
             item.status = "discovered"
             item.screening_review_status = "pending"
@@ -302,7 +519,7 @@ def test_manual_agent_run_accepts_target_date_for_backfill(tmp_path):
 
         assert response.status_code == 200
         assert response.json()["payload"]["target_date"] == "2026-08-24"
-        assert dispatched == [("daily", response.json()["id"])]
+        assert dispatched == [("daily_collect", response.json()["id"])]
 
 
 def test_manual_notice_upload_stores_files_and_starts_at_material_confirmation(tmp_path):
@@ -514,7 +731,7 @@ def test_enterprise_evidence_is_admin_managed_and_audited(tmp_path):
         )
 
 
-def test_manager_must_explain_override_of_do_not_recommend_result(tmp_path):
+def test_manager_decision_does_not_depend_on_legacy_financial_result(tmp_path):
     with build_client(tmp_path) as client:
         admin = login(client, "admin")
         collector = login(client, "neiqin")
@@ -537,19 +754,12 @@ def test_manager_must_explain_override_of_do_not_recommend_result(tmp_path):
         )
         client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=collector)
 
-        rejected = client.post(
+        accepted = client.post(
             f"/api/opportunities/{opportunity_id}/decision",
             headers=manager,
             json={"approve": True, "reason": ""},
         )
-        accepted = client.post(
-            f"/api/opportunities/{opportunity_id}/decision",
-            headers=manager,
-            json={"approve": True, "reason": "战略客户项目，负责人确认承担偏差"},
-        )
 
-        assert rejected.status_code == 422
-        assert "理由" in rejected.json()["detail"]
         assert accepted.status_code == 200
         assert accepted.json()["status"] == "material_confirmation"
 
@@ -591,23 +801,26 @@ def test_enterprise_evidence_file_is_stored_with_hash_and_can_be_downloaded(tmp_
         admin = login(client, "admin")
         collector = login(client, "neiqin")
         evidence_id = client.get("/api/enterprise/evidence", headers=admin).json()[0]["id"]
-        content = b"%PDF-1.4\nverified qualification evidence\n"
+        content = docx_bytes("建筑工程施工总承包资质，证书编号 A-001。")
 
         forbidden = client.post(
             f"/api/enterprise/evidence/{evidence_id}/file",
             headers=collector,
-            files={"file": ("qualification.pdf", content, "application/pdf")},
+            files={"file": ("qualification.docx", content, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         )
         uploaded = client.post(
             f"/api/enterprise/evidence/{evidence_id}/file",
             headers=admin,
-            files={"file": ("qualification.pdf", content, "application/pdf")},
+            files={"file": ("qualification.docx", content, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         )
 
         assert forbidden.status_code == 403
         assert uploaded.status_code == 200, uploaded.text
-        assert uploaded.json()["source_file"] == "qualification.pdf"
+        assert uploaded.json()["source_file"] == "qualification.docx"
         assert len(uploaded.json()["metadata"]["sha256"]) == 64
+        assert uploaded.json()["status"] == "valid"
+        assert uploaded.json()["metadata"]["auto_approval"]["status"] == "approved"
+        assert uploaded.json()["metadata"]["attachments"][-1]["reference_status"] == "indexed"
         downloaded = client.get(
             f"/api/enterprise/evidence/{evidence_id}/file", headers=collector
         )
@@ -820,6 +1033,8 @@ def test_project_package_rejects_unsafe_relative_path(tmp_path):
 
 
 def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tmp_path):
+    contract = docx_bytes("滨湖新区道路绿化提升项目施工合同，合同金额 2860 万元。")
+    bill = xlsx_bytes("乔木栽植 120 株")
     with build_client(tmp_path, storage_root=tmp_path / "objects") as client:
         admin = login(client, "admin")
         payload = {
@@ -845,10 +1060,10 @@ def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tm
             "/api/enterprise/project-packages/folder",
             headers=admin,
             files=[
-                ("file", ("招标文件.pdf", b"%PDF-1.4\nfolder package", "application/pdf")),
-                ("file", ("工程量清单.xlsx", b"PK\x03\x04sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                ("file", ("施工合同.docx", contract, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+                ("file", ("工程量清单.xlsx", bill, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
                 ("file", ("现场照片.jpg", b"\xff\xd8\xffphoto", "image/jpeg")),
-                ("relative_path", (None, "滨湖项目/招标文件/招标文件.pdf")),
+                ("relative_path", (None, "滨湖项目/合同/施工合同.docx")),
                 ("relative_path", (None, "滨湖项目/清单/工程量清单.xlsx")),
                 ("relative_path", (None, "滨湖项目/现场资料/现场照片.jpg")),
                 ("payload", (None, json.dumps(payload, ensure_ascii=False))),
@@ -861,26 +1076,28 @@ def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tm
         ingestion = package["metadata"]["ingestion"]
         assert package["name"] == "滨湖新区道路绿化提升项目"
         assert [item["relative_path"] for item in attachments] == [
-            "滨湖项目/招标文件/招标文件.pdf",
+            "滨湖项目/合同/施工合同.docx",
             "滨湖项目/清单/工程量清单.xlsx",
             "滨湖项目/现场资料/现场照片.jpg",
         ]
         assert ingestion["folder_name"] == "滨湖项目"
         assert ingestion["file_count"] == 3
         assert len(ingestion["manifest_hash"]) == 64
-        assert ingestion["status"] == "ready_for_review"
+        assert ingestion["status"] == "ready_with_warnings"
+        assert package["status"] == "valid"
+        assert package["metadata"]["auto_approval"]["status"] == "approved"
 
         evidence = client.get("/api/enterprise/evidence", headers=admin).json()
         assert sum(item["id"] == package["id"] for item in evidence) == 1
         runs = client.get("/api/agents/runs", headers=admin).json()
         task = next(run for run in runs if run["id"] == ingestion["task_id"])
         assert task["agent_type"] == "project_package_parse"
-        assert task["completed_steps"] == ["inventory", "parse", "assemble_context"]
-        assert task["status"] == "waiting_human"
+        assert task["completed_steps"] == ["inventory", "parse", "assemble_context", "analysis"]
+        assert task["status"] == "completed"
         assert task["result"]["file_count"] == 3
         assert len(task["result"]["files"]) == 3
         assert {item["relative_path"] for item in task["result"]["files"]} == {
-            "滨湖项目/招标文件/招标文件.pdf",
+            "滨湖项目/合同/施工合同.docx",
             "滨湖项目/清单/工程量清单.xlsx",
             "滨湖项目/现场资料/现场照片.jpg",
         }
@@ -1041,8 +1258,27 @@ def test_actual_bid_result_values_are_persisted_for_future_calibration(tmp_path)
 
 def test_qualification_reassessment_uses_only_enterprise_evidence_and_unblocks_gate(tmp_path):
     with build_client(tmp_path) as client:
+        admin = login(client, "admin")
         collector = login(client, "neiqin")
         writer = login(client, "bianzhi")
+        evidence_id = next(
+            item["id"]
+            for item in client.get("/api/enterprise/evidence", headers=admin).json()
+            if item["name"] == "市政公用工程施工总承包"
+        )
+        reviewed = client.post(
+            f"/api/enterprise/evidence/{evidence_id}/file",
+            headers=admin,
+            files={
+                "file": (
+                    "qualification.docx",
+                    docx_bytes("市政公用工程施工总承包资质"),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert reviewed.status_code == 200, reviewed.text
+        assert reviewed.json()["metadata"]["auto_approval"]["status"] == "approved"
         imported = client.post(
             "/api/opportunities/import",
             headers=collector,
@@ -1076,7 +1312,7 @@ def test_qualification_reassessment_uses_only_enterprise_evidence_and_unblocks_g
         assert forbidden.status_code == 403
         assert assessed.status_code == 200, assessed.text
         assert assessed.json()["qualification"]["overall"] == "met"
-        assert assessed.json()["qualification"]["items"][0]["evidence"] == "资质证书.pdf"
+        assert assessed.json()["qualification"]["items"][0]["evidence"] == "qualification.docx"
         confirmed = client.post(
             f"/api/opportunities/{imported['id']}/confirm", headers=collector
         )
@@ -1136,8 +1372,8 @@ def test_expired_enterprise_evidence_blocks_qualification_reassessment(tmp_path)
         )
 
         assert response.status_code == 200, response.text
-        assert response.json()["qualification"]["overall"] == "not_met"
-        assert response.json()["status"] == "archived"
+        assert response.json()["qualification"]["overall"] == "insufficient_data"
+        assert response.json()["status"] == "needs_data"
 
 
 def test_drafting_and_review_model_calls_are_auditable(tmp_path):
@@ -1192,7 +1428,7 @@ def test_manual_source_scan_is_dispatched_to_the_persistent_queue_in_celery_mode
         task = response.json()
         assert task["status"] == "queued"
         assert task["result"] == {}
-        assert dispatched == [("daily", task["id"])]
+        assert dispatched == [("daily_collect", task["id"])]
 
 
 def test_queue_dispatch_failure_is_persisted_for_manual_recovery(tmp_path):
@@ -1449,6 +1685,10 @@ def test_admin_can_inspect_and_test_model_gateway_without_secret_exposure(tmp_pa
         calls = client.get("/api/admin/model-calls", headers=admin).json()
         assert calls[0]["purpose"] == "connectivity"
         assert calls[0]["opportunity_id"] is None
+        runtime = client.get("/api/opportunities/model-status", headers=admin)
+        assert runtime.status_code == 200
+        assert runtime.json()["status"] == "connected"
+        assert runtime.json()["last_call_success"] is True
 
 
 def test_notice_qualification_and_financial_ai_are_structured_and_audited(tmp_path):

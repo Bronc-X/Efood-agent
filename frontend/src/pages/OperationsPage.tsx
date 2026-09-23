@@ -23,7 +23,7 @@ export function OperationsPage({ sources, runs, role, onRun, onResume, running }
 
       <section className="workspace-section">
         <div className="section-title-row"><div><span>SOURCE REGISTRY</span><h2>公开信息源</h2></div><p>每日 09:00 · 抓取前一日</p></div>
-        <div className="table-shell"><table><thead><tr><th>信息源</th><th>运行状态</th><th>累计机会</th><th>自动采集</th><th>最近巡检</th></tr></thead><tbody>{sources.map((source) => <tr key={source.code}><td><a href={source.base_url} target="_blank" rel="noreferrer"><strong>{source.name}</strong></a></td><td><span className={`source-health source-health--${source.health}`}><CircleDot aria-hidden="true" />{source.health === "healthy" ? "正常" : "需关注"}</span></td><td>{source.notice_count}</td><td>{source.code === "hefei" ? "每日 09:00" : "待取得样本后接入"}</td><td>{source.last_run_at ? new Date(source.last_run_at).toLocaleString("zh-CN") : "尚未运行"}</td></tr>)}</tbody></table></div>
+        <div className="table-shell"><table><thead><tr><th>信息源</th><th>运行状态</th><th>累计机会</th><th>自动采集</th><th>最近巡检</th></tr></thead><tbody>{sources.map((source) => <tr key={source.code}><td><a href={source.base_url} target="_blank" rel="noreferrer"><strong>{source.name}</strong></a></td><td><span className={`source-health source-health--${source.health}`}><CircleDot aria-hidden="true" />{source.health === "healthy" ? "正常" : "需关注"}</span></td><td>{source.notice_count}</td><td>{source.enabled && source.crawl_interval_minutes === 24 * 60 ? "每日 09:00" : "未启用自动采集"}</td><td>{source.last_run_at ? new Date(source.last_run_at).toLocaleString("zh-CN") : "尚未运行"}</td></tr>)}</tbody></table></div>
       </section>
 
       <section className="workspace-section">
@@ -47,7 +47,7 @@ export function OperationsPage({ sources, runs, role, onRun, onResume, running }
   );
 }
 
-function agentName(type: string) { return { source_scan: "合肥公告采集 Agent", opportunity_due_diligence: "逐项目尽调 Agent", document_parse: "文档解析 Agent", qualification: "资质匹配 Agent", financial: "财务测算 Agent" }[type] ?? type; }
+function agentName(type: string) { return { source_scan: "公开信源采集 Agent", opportunity_due_diligence: "逐项目尽调 Agent", document_parse: "文档解析 Agent", qualification: "资质匹配 Agent", financial: "财务测算 Agent" }[type] ?? type; }
 function checkpointLabel(step: string) { return { fetch: "采集", parse: "解析", deduplicate: "去重", classify: "分类", collect_list: "公告列表", archive_details: "详情归档", download_tender_pdfs: "招标文件", due_diligence: "逐项尽调", parse_pdf: "按页解析", match_evidence: "证据匹配", build_conclusion: "形成结论" }[step] ?? step; }
 function runStatus(status: string) { return { waiting_human: "等待人工", running: "运行中", failed: "失败待处理", queued: "排队中" }[status] ?? status; }
 function formatWan(amount: number | null) { return amount === null ? "待解析" : `${(amount / 10_000).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} 万元`; }

@@ -29,6 +29,16 @@ export interface ModelGatewayStatus {
   model: string | null;
 }
 
+export interface OpportunityModelStatus extends ModelGatewayStatus {
+  status: "not_configured" | "configured_unverified" | "running" | "connected" | "connection_failed" | "unavailable";
+  running_tasks: number;
+  pending_opportunities: number;
+  last_call_at: string | null;
+  last_call_success: boolean | null;
+  last_route: string | null;
+  last_purpose: string | null;
+}
+
 export interface FinancialScenario {
   probability: number;
   expected_net_value: number;
@@ -85,6 +95,7 @@ export interface Opportunity {
     location?: string | null;
     scope?: string | null;
     qualification_text?: string;
+    evaluation_criteria_text?: string;
     failures?: CollectionFailure[];
     attachment_manifest?: Array<Record<string, unknown>>;
   };
@@ -142,6 +153,7 @@ export interface DueDiligenceResult {
     reasons?: Array<{ rule?: string; matched?: boolean | null; evidence?: unknown }>;
   };
   mandatory_qualifications?: string[];
+  detailed_review_criteria?: string[];
   evidence_matches?: QualificationItem[];
   risks?: string[];
   missing_information?: string[];
@@ -233,6 +245,7 @@ export interface EvidenceAttachment {
   parse_error?: string | null;
   document_type?: string;
   text_length?: number;
+  reference_status?: "uploaded" | "indexed";
 }
 
 export interface ProjectPackageIngestion {
@@ -245,9 +258,18 @@ export interface ProjectPackageIngestion {
   status?: string;
   task_id?: string;
   error?: string;
+  unreadable_file_count?: number;
+  processed_at?: string;
+}
+
+export interface EvidenceAutoApproval {
+  status?: "approved";
+  approved_at?: string;
+  reason?: string;
 }
 
 export interface ProjectPackageDetails {
+  archive_category?: "won" | "participated" | "other";
   category?: string;
   region?: string;
   owner?: string;
@@ -269,6 +291,7 @@ export interface EvidenceItem {
     record_kind?: string;
     project?: ProjectPackageDetails;
     ingestion?: ProjectPackageIngestion;
+    auto_approval?: EvidenceAutoApproval;
     ai_analysis?: {
       status?: string;
       summary?: string;
@@ -282,6 +305,23 @@ export interface EvidenceItem {
     content_type?: string;
     size?: number;
     sha256?: string;
+    qualification_serial_number?: number;
+    subject_code?: string;
+    registered_capital?: string;
+    registered_address?: string;
+    business_scope?: string;
+    performance_serial_number?: number;
+    contract_amount_wan?: number;
+    contract_signed_date?: string | null;
+    completion_date?: string | null;
+    project_manager?: string;
+    honor_serial_number?: number;
+    award_issuer?: string;
+    award_type?: string;
+    award_date?: string | null;
+    personnel_serial_number?: number;
+    qualification_certificate?: string;
+    title_certificate?: string;
   };
 }
 

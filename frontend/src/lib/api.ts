@@ -6,6 +6,7 @@ import type {
   ModelCallItem,
   ModelGatewayStatus,
   Opportunity,
+  OpportunityModelStatus,
   SourceInfo,
   User,
 } from "../types";
@@ -40,6 +41,17 @@ export class ApiClient {
 
   getOpportunity(id: number): Promise<Opportunity> {
     return this.request(`/api/opportunities/${id}`);
+  }
+
+  getOpportunityModelStatus(): Promise<OpportunityModelStatus> {
+    return this.request("/api/opportunities/model-status");
+  }
+
+  collectOpportunitySource(payload: { source_url: string; target_date?: string }): Promise<AgentRun> {
+    return this.request("/api/opportunities/source-collection", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   getEvidence(): Promise<EvidenceItem[]> {
@@ -110,13 +122,6 @@ export class ApiClient {
     );
     if (!response.ok) throw new Error(await extractError(response));
     return response.blob();
-  }
-
-  updateFinancialAssessment(id: number, payload: Record<string, unknown>): Promise<Opportunity> {
-    return this.request(`/api/opportunities/${id}/financial-assessment`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
   }
 
   updateQualificationAssessment(id: number, payload: Record<string, unknown>): Promise<Opportunity> {

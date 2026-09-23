@@ -101,6 +101,6 @@ test("queued source scans are reported as queued rather than completed", async (
   await user.click(screen.getAllByRole("button", { name: "机会中心" })[0]);
   await user.click(screen.getByRole("button", { name: "立即巡检" }));
 
-  expect(await screen.findByRole("status")).toHaveTextContent("合肥公告采集已进入任务队列");
+  expect(await screen.findByRole("status")).toHaveTextContent("公开信源采集已进入任务队列");
   expect(screen.getByRole("status")).toHaveClass("toast--success");
 });

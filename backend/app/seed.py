@@ -24,14 +24,76 @@ def seed_database(db: Session) -> None:
                 User(username="admin", full_name="系统管理员", role="admin", password_hash=hash_password(initial_password)),
             ]
         )
-    if db.scalar(select(func.count(Source.code))) == 0:
-        db.add_all(
-            [
-                Source(code="anhui", name="安徽省公共资源交易平台", base_url="https://ggzy.ah.gov.cn/", notice_count=18),
-                Source(code="hefei", name="合肥市公共资源交易中心", base_url="https://ggzy.hefei.gov.cn/", notice_count=12),
-                Source(code="wuhu", name="芜湖市公共资源交易中心", base_url="https://whsggzy.wuhu.gov.cn/", notice_count=8, health="attention"),
-            ]
-        )
+    default_sources = [
+        {
+            "code": "anhui",
+            "name": "安徽省公共资源交易平台（演示）",
+            "base_url": "https://ggzy.ah.gov.cn/",
+            "notice_count": 18,
+            "enabled": False,
+            "crawl_interval_minutes": 60,
+        },
+        {
+            "code": "hefei",
+            "name": "合肥市公共资源交易中心",
+            "base_url": "https://ggzy.hefei.gov.cn/jyxx/002001/engineer2.html",
+            "notice_count": 12,
+            "enabled": True,
+            "crawl_interval_minutes": 24 * 60,
+        },
+        {
+            "code": "wuhu",
+            "name": "芜湖市公共资源交易中心（演示）",
+            "base_url": "https://whsggzy.wuhu.gov.cn/",
+            "notice_count": 8,
+            "enabled": False,
+            "crawl_interval_minutes": 60,
+        },
+        {
+            "code": "ahggzyjt",
+            "name": "安徽公共资源交易集团",
+            "base_url": "https://www.ahggzyjt.com/jiaoyxx/020001/020001003/",
+            "notice_count": 0,
+            "enabled": True,
+            "crawl_interval_minutes": 24 * 60,
+        },
+        {
+            "code": "maanshan",
+            "name": "马鞍山市公共资源交易中心",
+            "base_url": "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/trade_info.html",
+            "notice_count": 0,
+            "enabled": True,
+            "crawl_interval_minutes": 24 * 60,
+        },
+        {
+            "code": "luan",
+            "name": "六安市公共资源交易中心",
+            "base_url": "http://ggzy.luan.gov.cn/jyxx/001001/jysearch.html",
+            "notice_count": 0,
+            "enabled": True,
+            "crawl_interval_minutes": 24 * 60,
+        },
+        {
+            "code": "chuzhou",
+            "name": "滁州市公共资源交易中心",
+            "base_url": (
+                "https://ggzy.chuzhou.gov.cn/jiaoyixinxi/005001/005001003/"
+                "bussinessiBulid.html?cnum=005001003"
+            ),
+            "notice_count": 0,
+            "enabled": True,
+            "crawl_interval_minutes": 24 * 60,
+        },
+    ]
+    for values in default_sources:
+        source = db.get(Source, values["code"])
+        if source is None:
+            db.add(Source(**values))
+            continue
+        source.name = values["name"]
+        source.base_url = values["base_url"]
+        source.enabled = values["enabled"]
+        source.crawl_interval_minutes = values["crawl_interval_minutes"]
     if db.scalar(select(func.count(Opportunity.id))) == 0:
         now = datetime.now(timezone.utc)
         complete_financial = {

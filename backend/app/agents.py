@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.native_http import curl_request, public_http_backend, request_public_url
+
 
 class UnsafeSourceUrl(ValueError):
     pass
@@ -301,35 +303,47 @@ class ModelGateway:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        with httpx.Client(
-            timeout=self.timeout_seconds,
-            transport=self.transport,
-            headers=headers,
-        ) as client:
-            for attempt in range(3):
-                try:
-                    response = client.post(
-                        url,
-                        json={
-                            "model": route.model,
-                            "messages": messages,
-                            "temperature": 0.1,
-                        },
-                    )
-                    break
-                except httpx.TransportError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(self.retry_delay_seconds * (attempt + 1))
-            try:
-                response.raise_for_status()
-                payload = response.json()
-            except httpx.HTTPStatusError as exc:
-                raise ValueError(
-                    f"模型网关请求失败（HTTP {exc.response.status_code}）"
-                ) from None
-            except ValueError:
-                raise ValueError("模型网关返回格式无效") from None
+        request_payload = {
+            "model": route.model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        response = None
+        backend = public_http_backend()
+        if backend != "curl" or self.transport is not None:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                transport=self.transport,
+                headers=headers,
+            ) as client:
+                for attempt in range(3):
+                    try:
+                        response = client.post(url, json=request_payload)
+                        break
+                    except httpx.TransportError:
+                        if attempt == 2:
+                            if backend != "auto" or self.transport is not None:
+                                raise
+                            break
+                        time.sleep(self.retry_delay_seconds * (attempt + 1))
+        if response is None:
+            hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+            response = curl_request(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+                timeout=self.timeout_seconds,
+                follow_redirects=True,
+                allowed_hosts={hostname},
+                max_bytes=20 * 1024 * 1024,
+            )
+        if response.status_code >= 400:
+            raise ValueError(f"模型网关请求失败（HTTP {response.status_code}）")
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError("模型网关返回格式无效") from None
         try:
             return str(payload["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
@@ -449,15 +463,19 @@ def build_grounded_prompt(*, task: str, tender_text: str) -> str:
 
 async def fetch_public_html(url: str, *, timeout_seconds: float = 15.0) -> str:
     validate_public_source_url(url, resolve_dns=True)
-    async with httpx.AsyncClient(
+    hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+    response = await request_public_url(
+        url,
         timeout=timeout_seconds,
         follow_redirects=True,
         headers={"User-Agent": "ZhonghuiBidAgent/0.1 (internal public-data monitor)"},
-    ) as client:
-        response = await client.get(url)
-        validate_public_source_url(str(response.url), resolve_dns=True)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "")
-        if "text/html" not in content_type:
-            raise ValueError("信息源返回的不是 HTML 页面")
-        return response.text
+        allowed_hosts={hostname},
+        max_bytes=20 * 1024 * 1024,
+    )
+    validate_public_source_url(str(response.url), resolve_dns=True)
+    if response.status_code >= 400:
+        raise ValueError(f"信息源返回 HTTP {response.status_code}")
+    content_type = response.headers.get("content-type", "")
+    if "text/html" not in content_type:
+        raise ValueError("信息源返回的不是 HTML 页面")
+    return response.text

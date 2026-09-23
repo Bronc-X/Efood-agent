@@ -25,6 +25,11 @@ class AgentRunRequest(BaseModel):
     target_date: date | None = None
 
 
+class SourceCollectionRequest(BaseModel):
+    source_url: str = Field(min_length=8, max_length=2048)
+    target_date: date | None = None
+
+
 class FinalDecisionRequest(DecisionRequest):
     version_id: str
 
