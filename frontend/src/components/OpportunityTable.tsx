@@ -20,11 +20,9 @@ export function OpportunityTable({
             <th scope="col">地区</th>
             <th scope="col">金额</th>
             <th scope="col">截止日期</th>
-            <th scope="col">相关性</th>
             <th scope="col">采集</th>
             <th scope="col">尽调</th>
             <th scope="col">资质</th>
-            <th scope="col">财务判断</th>
             <th scope="col">流程状态</th>
           </tr>
         </thead>
@@ -44,17 +42,11 @@ export function OpportunityTable({
               <td data-label="地区">{item.region}</td>
               <td data-label="金额" className="tabular">{formatAmount(item.amount)}</td>
               <td data-label="截止" className="tabular">{formatDate(item.deadline)}</td>
-              <td data-label="相关性"><span className={`status-text status-text--${item.relevance_verdict ?? "uncertain"}`}>{relevanceLabel(item.relevance_verdict)}</span></td>
               <td data-label="采集"><span className={`status-text status-text--${item.collection_status ?? "complete"}`}>{collectionLabel(item.collection_status)}</span></td>
               <td data-label="尽调"><span className={`status-text status-text--${item.due_diligence_status ?? "pending"}`}>{diligenceLabel(item.due_diligence_status)}</span></td>
               <td data-label="资质">
                 <span className={`status-text status-text--${item.intake_mode === "manual_due_diligence" ? "met" : item.qualification.overall}`}>
                   {item.intake_mode === "manual_due_diligence" ? "人工尽调" : qualificationLabel(item.qualification.overall)}
-                </span>
-              </td>
-              <td data-label="财务">
-                <span className={`status-text status-text--${item.intake_mode === "manual_due_diligence" ? "recommend" : String(item.financial.recommendation ?? "needs_data")}`}>
-                  {item.intake_mode === "manual_due_diligence" ? "人工尽调" : financialLabel(String(item.financial.recommendation ?? "needs_data"))}
                 </span>
               </td>
               <td data-label="流程">{statusLabel(item.status)}</td>
@@ -82,10 +74,6 @@ function formatDate(value: string | null) {
   }).format(new Date(value));
 }
 
-export function relevanceLabel(value?: string) {
-  return { matched: "匹配", not_matched: "不匹配", uncertain: "不确定" }[value ?? ""] ?? "不确定";
-}
-
 export function collectionLabel(value?: string) {
   return { complete: "采集完整", collecting: "采集中", missing_tender_pdf: "缺招标文件", detail_failed: "详情失败", download_failed: "下载失败" }[value ?? ""] ?? "待采集";
 }
@@ -94,20 +82,16 @@ export function diligenceLabel(value?: string) {
   return { pending: "待尽调", running: "处理中", completed: "已完成", needs_attention: "需人工关注", failed: "分析失败" }[value ?? ""] ?? "待尽调";
 }
 
+export function relevanceLabel(value?: string) {
+  return { matched: "相关", not_matched: "不相关", uncertain: "待核对" }[value ?? ""] ?? "待核对";
+}
+
 function qualificationLabel(status: string) {
   return {
     met: "资质满足",
     not_met: "资质不符",
     insufficient_data: "资料不足",
   }[status] ?? "待核验";
-}
-
-function financialLabel(recommendation: string) {
-  return {
-    recommend: "建议投标",
-    do_not_recommend: "不建议投标",
-    needs_data: "待测算",
-  }[recommendation] ?? "待测算";
 }
 
 export function statusLabel(status: string) {

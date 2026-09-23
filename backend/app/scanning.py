@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
 
 from sqlalchemy import select
@@ -39,8 +39,6 @@ BUSINESS_KEYWORDS = [
     "景观附属",
     "绿化工程",
 ]
-MINIMUM_AMOUNT = 10_000_000
-
 SourceFetcher = Callable[[str], Awaitable[str]]
 
 
@@ -51,8 +49,22 @@ async def execute_source_scan(
     fetcher: SourceFetcher,
     actor: User | None = None,
     hefei_adapter=None,
+    anhui_group_adapter=None,
+    regional_adapters=None,
     storage=None,
+    model_gateway=None,
+    model_data_classification: str = "restricted",
 ) -> AgentTask:
+    if (task.payload or {}).get("mode") == "daily_collect":
+        return await execute_daily_collection(
+            db,
+            task,
+            hefei_adapter=hefei_adapter,
+            anhui_group_adapter=anhui_group_adapter,
+            regional_adapters=regional_adapters,
+            storage=storage,
+            actor=actor,
+        )
     if (task.payload or {}).get("mode") == "daily":
         return await execute_hefei_daily_scan(
             db,
@@ -60,6 +72,8 @@ async def execute_source_scan(
             adapter=hefei_adapter,
             storage=storage,
             actor=actor,
+            model_gateway=model_gateway,
+            model_data_classification=model_data_classification,
         )
     sources = db.scalars(
         select(Source).where(Source.enabled.is_(True)).order_by(Source.code)
@@ -89,7 +103,8 @@ async def execute_source_scan(
                 base_url=source.base_url,
                 region_keywords=REGION_KEYWORDS,
                 business_keywords=BUSINESS_KEYWORDS,
-                minimum_amount=MINIMUM_AMOUNT,
+                minimum_amount=(task.payload or {}).get("min_amount"),
+                maximum_amount=(task.payload or {}).get("max_amount"),
             )
             _complete_checkpoint(task, "parse")
 
@@ -159,6 +174,240 @@ async def execute_source_scan(
     return task
 
 
+async def execute_daily_collection(
+    db: Session,
+    task: AgentTask,
+    *,
+    hefei_adapter=None,
+    anhui_group_adapter=None,
+    regional_adapters=None,
+    storage=None,
+    actor: User | None = None,
+) -> AgentTask:
+    from app.anhui_group import AnhuiGroupAdapter, collect_anhui_group_notices
+    from app.hefei import HefeiAdapter, collect_hefei_notices
+    from app.regional_sources import (
+        REGIONAL_SOURCE_CONFIGS,
+        collect_regional_notices,
+    )
+    from app.storage import build_object_storage
+
+    target_date = _task_target_date(task)
+    if target_date is None:
+        db.commit()
+        return task
+    object_storage = storage or build_object_storage()
+    min_amount = (task.payload or {}).get("min_amount")
+    max_amount = (task.payload or {}).get("max_amount")
+    collectors = [
+        (
+            "hefei",
+            lambda: collect_hefei_notices(
+                db,
+                adapter=hefei_adapter or HefeiAdapter(),
+                storage=object_storage,
+                target_date=target_date,
+                min_amount=min_amount,
+                max_amount=max_amount,
+            ),
+        ),
+        (
+            "ahggzyjt",
+            lambda: collect_anhui_group_notices(
+                db,
+                adapter=anhui_group_adapter or AnhuiGroupAdapter(),
+                storage=object_storage,
+                target_date=target_date,
+                min_amount=min_amount,
+                max_amount=max_amount,
+            ),
+        ),
+    ]
+    for source_code, adapter in (regional_adapters or {}).items():
+        config = REGIONAL_SOURCE_CONFIGS.get(source_code)
+        if config is None:
+            continue
+        collectors.append(
+            (
+                source_code,
+                lambda config=config, adapter=adapter: collect_regional_notices(
+                    db,
+                    config=config,
+                    adapter=adapter,
+                    storage=object_storage,
+                    target_date=target_date,
+                    min_amount=min_amount,
+                    max_amount=max_amount,
+                ),
+            )
+        )
+    selected_codes = (task.payload or {}).get("source_codes")
+    if selected_codes is not None:
+        allowed_codes = set(selected_codes)
+        collectors = [item for item in collectors if item[0] in allowed_codes]
+    collectors = [
+        item for item in collectors
+        if (source := db.get(Source, item[0])) is None or source.enabled
+    ]
+    if not collectors:
+        task.status = "completed"
+        task.next_step = None
+        task.result = {"target_date": target_date.isoformat(), "total": 0, "sources": {}, "message": "没有启用的待采集信息源"}
+        db.commit()
+        return task
+    task.status = "running"
+    task.error = None
+    task.next_step = "collect:hefei"
+    db.commit()
+    source_results: dict[str, dict] = {}
+    failed_sources: list[str] = []
+    for source_code, collect in collectors:
+        task.next_step = f"collect:{source_code}"
+        db.commit()
+        try:
+            summary = await collect()
+            source_results[source_code] = summary.as_dict()
+            source = db.get(Source, source_code)
+            if source is not None:
+                source.last_run_at = datetime.now(timezone.utc)
+                source.health = "attention" if summary.failed else "healthy"
+            _complete_checkpoint(task, f"collect:{source_code}")
+        except Exception as exc:
+            failed_sources.append(source_code)
+            source_results[source_code] = {
+                "target_date": target_date.isoformat(),
+                "error": str(exc) or exc.__class__.__name__,
+            }
+            source = db.get(Source, source_code)
+            if source is not None:
+                source.health = "attention"
+                source.last_run_at = datetime.now(timezone.utc)
+            db.commit()
+    total = sum(int(value.get("total", 0)) for value in source_results.values())
+    new = sum(int(value.get("new", 0)) for value in source_results.values())
+    updated = sum(int(value.get("updated", 0)) for value in source_results.values())
+    task.status = "failed" if len(failed_sources) == len(collectors) else "waiting_human"
+    task.next_step = "source_recovery" if task.status == "failed" else "scheduled_due_diligence_0910"
+    task.error = "、".join(failed_sources) + " 信源采集失败" if failed_sources else None
+    task.result = {
+        "target_date": target_date.isoformat(),
+        "total": total,
+        "new": new,
+        "updated": updated,
+        "sources": source_results,
+        "failed_sources": failed_sources,
+        "message": (
+            "公告采集部分完成，异常信源已转人工；09:10 将处理已入库机会"
+            if failed_sources
+            else "前一日公告与招标文件已入库，等待 09:10 自动尽调"
+        ),
+    }
+    audit(
+        db,
+        "agent.daily_collection_completed" if task.status != "failed" else "agent.daily_collection_failed",
+        actor=actor,
+        entity_type="agent_task",
+        entity_id=task.id,
+        detail={
+            "target_date": target_date.isoformat(),
+            "total": total,
+            "new": new,
+            "updated": updated,
+            "failed_sources": failed_sources,
+        },
+    )
+    db.commit()
+    return task
+
+
+def execute_scheduled_due_diligence(
+    db: Session,
+    task: AgentTask,
+    *,
+    storage=None,
+    actor: User | None = None,
+    model_gateway=None,
+    model_data_classification: str = "restricted",
+) -> AgentTask:
+    from app.due_diligence import execute_opportunity_due_diligence
+    from app.storage import build_object_storage
+
+    target_date = _task_target_date(task)
+    if target_date is None:
+        db.commit()
+        return task
+    object_storage = storage or build_object_storage()
+    opportunities = db.scalars(
+        select(Opportunity).where(
+            Opportunity.crawl_date == target_date,
+            Opportunity.due_diligence_status.in_({"pending", "failed"}),
+        ).order_by(Opportunity.id)
+    ).all()
+    task.status = "running"
+    task.error = None
+    task.next_step = "due_diligence"
+    db.commit()
+    child_task_ids: list[str] = []
+    failed = 0
+    for opportunity in opportunities:
+        child = AgentTask(
+            agent_type="opportunity_due_diligence",
+            status="queued",
+            completed_steps=[],
+            next_step="parse_pdf",
+            payload={
+                "parent_task_id": task.id,
+                "opportunity_id": opportunity.id,
+                "notice_version": opportunity.notice_version,
+            },
+            result={},
+        )
+        db.add(child)
+        db.flush()
+        child_task_ids.append(child.id)
+        try:
+            execute_opportunity_due_diligence(
+                db,
+                child,
+                opportunity,
+                storage=object_storage,
+                gateway=model_gateway,
+                data_classification=model_data_classification,
+            )
+        except Exception as exc:
+            failed += 1
+            child.status = "failed"
+            child.next_step = child.next_step or "due_diligence"
+            child.error = str(exc) or exc.__class__.__name__
+            opportunity.due_diligence_status = "failed"
+            db.commit()
+    _complete_checkpoint(task, "due_diligence")
+    task.status = "waiting_human"
+    task.next_step = "collector_review"
+    task.result = {
+        "target_date": target_date.isoformat(),
+        "total": len(opportunities),
+        "completed": len(opportunities) - failed,
+        "failed": failed,
+        "child_task_ids": child_task_ids,
+        "message": "企业资料匹配与尽调完成，等待人员审阅",
+    }
+    audit(
+        db,
+        "agent.scheduled_due_diligence_completed",
+        actor=actor,
+        entity_type="agent_task",
+        entity_id=task.id,
+        detail={
+            "target_date": target_date.isoformat(),
+            "total": len(opportunities),
+            "failed": failed,
+        },
+    )
+    db.commit()
+    return task
+
+
 async def execute_hefei_daily_scan(
     db: Session,
     task: AgentTask,
@@ -166,6 +415,8 @@ async def execute_hefei_daily_scan(
     adapter=None,
     storage=None,
     actor: User | None = None,
+    model_gateway=None,
+    model_data_classification: str = "restricted",
 ) -> AgentTask:
     from datetime import date
 
@@ -227,6 +478,8 @@ async def execute_hefei_daily_scan(
                     child,
                     opportunity,
                     storage=object_storage,
+                    gateway=model_gateway,
+                    data_classification=model_data_classification,
                 )
             except Exception as exc:
                 child.status = "failed"
@@ -283,6 +536,17 @@ def resume_agent_task(task: AgentTask) -> None:
     task.status = "running"
     task.error = None
     task.attempt += 1
+
+
+def _task_target_date(task: AgentTask) -> date | None:
+    raw_target = str((task.payload or {}).get("target_date") or "")
+    try:
+        return date.fromisoformat(raw_target)
+    except ValueError:
+        task.status = "failed"
+        task.next_step = "target_date"
+        task.error = "目标日期无效"
+        return None
 
 
 def _complete_checkpoint(task: AgentTask, step: str) -> None:

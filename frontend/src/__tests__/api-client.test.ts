@@ -39,6 +39,28 @@ test("API client sends the bearer token and surfaces backend errors", async () =
 });
 
 
+test("API client submits a public source URL for opportunity collection", async () => {
+  const { ApiClient } = await import("../lib/api");
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(JSON.stringify({ id: "run-1", status: "waiting_human" }), {
+      status: 201,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+  const payload = {
+    source_url: "https://www.ahggzyjt.com/jiaoyxx/020001/020001003/",
+    target_date: "2026-09-14",
+  };
+
+  await new ApiClient("test-token").collectOpportunitySource(payload);
+
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/api/opportunities/source-collection",
+    expect.objectContaining({ method: "POST", body: JSON.stringify(payload) }),
+  );
+});
+
+
 test("API client sends multiple evidence files in one request", async () => {
   const { ApiClient } = await import("../lib/api");
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -63,6 +85,29 @@ test("API client sends multiple evidence files in one request", async () => {
     "滨湖项目/证照/营业执照.pdf",
     "滨湖项目/证照/营业执照附页.jpg",
   ]);
+});
+
+
+test("API client uploads project background files with their category", async () => {
+  const { ApiClient } = await import("../lib/api");
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(JSON.stringify({ id: 7, notice_files: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+  const files = [
+    new File(["drawing"], "总平面图.dwg", { type: "application/octet-stream" }),
+    new File(["note"], "图纸说明.txt", { type: "text/plain" }),
+  ];
+
+  await new ApiClient("test-token").uploadOpportunityBackgroundFiles(7, "drawings", files);
+
+  expect(fetchMock.mock.calls[0][0]).toBe("/api/opportunities/7/background-files");
+  const request = fetchMock.mock.calls[0][1];
+  expect(request).toMatchObject({ method: "POST" });
+  expect((request?.body as FormData).get("file_category")).toBe("drawings");
+  expect((request?.body as FormData).getAll("file")).toEqual(files);
 });
 
 

@@ -75,9 +75,9 @@ test("failed source scans are surfaced as human work instead of success", async 
   const user = userEvent.setup();
   render(<App />);
 
-  await screen.findByRole("heading", { name: "今日作业" });
+  await screen.findByRole("heading", { name: "作业台" });
   await user.click(screen.getAllByRole("button", { name: "机会中心" })[0]);
-  await user.click(screen.getByRole("button", { name: "立即巡检" }));
+  await user.click(screen.getByRole("button", { name: "按金额巡检" }));
 
   expect(await screen.findByRole("status")).toHaveTextContent(
     "巡检失败，已转入人工待办：信息源不能指向本机、内网或链路本地地址",
@@ -97,10 +97,10 @@ test("queued source scans are reported as queued rather than completed", async (
   });
   render(<App />);
 
-  await screen.findByRole("heading", { name: "今日作业" });
+  await screen.findByRole("heading", { name: "作业台" });
   await user.click(screen.getAllByRole("button", { name: "机会中心" })[0]);
-  await user.click(screen.getByRole("button", { name: "立即巡检" }));
+  await user.click(screen.getByRole("button", { name: "按金额巡检" }));
 
-  expect(await screen.findByRole("status")).toHaveTextContent("合肥公告采集已进入任务队列");
+  expect(await screen.findByRole("status")).toHaveTextContent("公开信源采集已进入任务队列");
   expect(screen.getByRole("status")).toHaveClass("toast--success");
 });

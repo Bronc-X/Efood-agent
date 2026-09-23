@@ -29,7 +29,6 @@ function opportunity(overrides: Partial<Opportunity>): Opportunity {
     status: "discovered",
     notice_version: 1,
     qualification: { overall: "met", items: [] },
-    financial: { recommendation: "needs_data", status: "insufficient_data" },
     review_issues: [],
     current_version: null,
     final_approval: null,
@@ -54,8 +53,113 @@ test("opportunity center owns both source-agent search and manual notice intake"
   );
 
   expect(screen.getByText("检索 Agent")).toBeVisible();
-  expect(screen.getByRole("button", { name: "立即巡检" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "按金额巡检" })).toBeVisible();
   expect(screen.getByRole("button", { name: /人工上传招标公告/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /添加抓取信源/ })).toBeVisible();
+});
+
+test("manual scan sends the selected amount range in yuan", async () => {
+  const user = userEvent.setup();
+  const onRunAgent = vi.fn();
+  render(<OpportunitiesPage opportunities={[]} role="collector" agentRuns={[]} onSelect={vi.fn()} onImport={vi.fn()} onRunAgent={onRunAgent} runningAgent={false} />);
+  await user.type(screen.getByLabelText("巡检最低金额（万元）"), "350");
+  await user.type(screen.getByLabelText("巡检最高金额（万元）"), "800");
+  await user.click(screen.getByRole("button", { name: "按金额巡检" }));
+  expect(onRunAgent).toHaveBeenCalledWith(3_500_000, 8_000_000);
+});
+
+
+test("opportunity center shows realtime model usage and nine ten schedule", () => {
+  render(
+    <OpportunitiesPage
+      opportunities={[]}
+      role="collector"
+      agentRuns={[]}
+      modelStatus={{
+        configured: true,
+        endpoint: "testvideo.site",
+        model: "gpt-5.6-terra",
+        status: "running",
+        running_tasks: 2,
+        pending_opportunities: 5,
+        last_call_at: null,
+        last_call_success: null,
+        last_route: "external",
+        last_purpose: "qualification_analysis",
+      }}
+      onSelect={vi.fn()}
+      onImport={vi.fn()}
+      onCollectSource={vi.fn()}
+      onRunAgent={vi.fn()}
+      runningAgent={false}
+    />,
+  );
+
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("正在调用模型匹配");
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("gpt-5.6-terra · 2 个任务处理中");
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("每日 09:10");
+});
+
+
+test("opportunity center distinguishes configured, connected and failed model states", () => {
+  const baseStatus = {
+    configured: true,
+    endpoint: "testvideo.site",
+    model: "gpt-5.6-terra",
+    running_tasks: 0,
+    pending_opportunities: 3,
+    last_call_at: null,
+    last_call_success: null,
+    last_route: null,
+    last_purpose: null,
+  } as const;
+  const props = {
+    opportunities: [],
+    role: "collector" as const,
+    agentRuns: [],
+    onSelect: vi.fn(),
+    onImport: vi.fn(),
+    onCollectSource: vi.fn(),
+    onRunAgent: vi.fn(),
+    runningAgent: false,
+  };
+  const view = render(
+    <OpportunitiesPage
+      {...props}
+      modelStatus={{ ...baseStatus, status: "configured_unverified" }}
+    />,
+  );
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("配置完成，尚未验证");
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("尚未进行真实连接测试");
+
+  view.rerender(
+    <OpportunitiesPage
+      {...props}
+      modelStatus={{
+        ...baseStatus,
+        status: "connection_failed",
+        last_call_at: "2026-09-15T09:30:00+08:00",
+        last_call_success: false,
+        last_purpose: "connectivity",
+      }}
+    />,
+  );
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("连接失败");
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("最近连接验证失败");
+
+  view.rerender(
+    <OpportunitiesPage
+      {...props}
+      modelStatus={{
+        ...baseStatus,
+        status: "connected",
+        last_call_at: "2026-09-15T09:35:00+08:00",
+        last_call_success: true,
+        last_purpose: "connectivity",
+      }}
+    />,
+  );
+  expect(screen.getByLabelText("本地大模型实时状态")).toHaveTextContent("连接成功");
 });
 
 
@@ -104,7 +208,7 @@ test("opportunity center keeps undated notices after the newest publication day"
 });
 
 
-test("opportunity center filters collection relevance diligence and workflow states", async () => {
+test("opportunity center filters collection diligence and workflow states", async () => {
   const user = userEvent.setup();
   render(
     <OpportunitiesPage
@@ -124,6 +228,7 @@ test("opportunity center filters collection relevance diligence and workflow sta
   await user.selectOptions(screen.getByLabelText("采集状态"), "missing_tender_pdf");
   expect(screen.getByText("待关注项目")).toBeVisible();
   expect(screen.queryByText("匹配项目")).not.toBeInTheDocument();
-  await user.selectOptions(screen.getByLabelText("相关性"), "matched");
+  expect(screen.queryByLabelText("相关性")).not.toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("尽调状态"), "completed");
   expect(screen.getByText("当前筛选条件下没有招标机会")).toBeVisible();
 });

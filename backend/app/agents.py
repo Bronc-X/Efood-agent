@@ -6,11 +6,12 @@ import re
 import socket
 import time
 from dataclasses import dataclass
-from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+
+from app.native_http import curl_request, public_http_backend, request_public_url
 
 
 class UnsafeSourceUrl(ValueError):
@@ -20,7 +21,7 @@ class UnsafeSourceUrl(ValueError):
 @dataclass(slots=True)
 class NoticeCandidate:
     title: str
-    amount: float
+    amount: float | None
     url: str
 
 
@@ -84,7 +85,8 @@ def extract_notice_candidates(
     base_url: str,
     region_keywords: list[str],
     business_keywords: list[str],
-    minimum_amount: float,
+    minimum_amount: float | None = None,
+    maximum_amount: float | None = None,
 ) -> list[NoticeCandidate]:
     validate_public_source_url(base_url)
     soup = BeautifulSoup(html, "html.parser")
@@ -100,7 +102,7 @@ def extract_notice_candidates(
         if not any(keyword in title for keyword in business_keywords):
             continue
         amount = extract_amount(title)
-        if amount is None or amount < minimum_amount:
+        if not amount_matches(amount, minimum_amount, maximum_amount):
             continue
         url = urljoin(base_url, str(anchor["href"]))
         validate_public_source_url(url)
@@ -109,6 +111,19 @@ def extract_notice_candidates(
         seen_urls.add(url)
         results.append(NoticeCandidate(title=title, amount=amount, url=url))
     return results
+
+
+def amount_matches(
+    amount: float | None,
+    minimum_amount: float | None,
+    maximum_amount: float | None,
+) -> bool:
+    # Missing amounts remain visible so a collector can verify them manually.
+    if amount is None:
+        return True
+    return (minimum_amount is None or amount >= minimum_amount) and (
+        maximum_amount is None or amount <= maximum_amount
+    )
 
 
 def extract_amount(text: str) -> float | None:
@@ -132,7 +147,6 @@ class ModelRouter:
         "embedding",
         "reranking",
         "qualification",
-        "financial",
         "deduplication",
     }
 
@@ -144,7 +158,7 @@ class ModelRouter:
         local_model: str = "local-rules-and-retrieval",
     ) -> None:
         self.external_endpoint = external_endpoint
-        self.external_model = external_model or "enterprise-model"
+        self.external_model = external_model
         self.local_model = local_model
 
     def choose(self, *, task: str, data_classification: str) -> ModelRoute:
@@ -162,7 +176,7 @@ class ModelRouter:
                 model=self.local_model,
                 reason="deterministic_or_local_task",
             )
-        if self.external_endpoint:
+        if self.external_endpoint and self.external_model:
             return ModelRoute(
                 route="external",
                 provider="enterprise-api",
@@ -236,7 +250,6 @@ class ModelGateway:
         data_classification: str,
         tender_text: str,
         sent_fields: list[str],
-        local_fallback: Callable[[], str],
     ) -> ModelExecution:
         route = self.router.choose(
             task=task,
@@ -245,13 +258,17 @@ class ModelGateway:
         started = time.perf_counter()
         try:
             if route.route == "local":
-                content = local_fallback()
-            else:
-                content = self._execute_external(
-                    route=route,
-                    task_instruction=task_instruction,
-                    tender_text=tender_text,
-                )
+                messages = {
+                    "restricted_data": "受限数据不允许调用外部模型",
+                    "deterministic_or_local_task": "该任务必须由本地确定性服务执行",
+                    "external_gateway_unavailable": "外部模型网关未配置",
+                }
+                raise ValueError(messages.get(route.reason, "模型任务没有可用执行路由"))
+            content = self._execute_external(
+                route=route,
+                task_instruction=task_instruction,
+                tender_text=tender_text,
+            )
             if not content.strip():
                 raise ValueError("模型返回内容为空")
         except ModelGatewayError:
@@ -297,39 +314,53 @@ class ModelGateway:
         endpoint = self.router.external_endpoint
         if not endpoint:
             raise ValueError("外部模型网关地址未配置")
+        if not self.api_key:
+            raise ValueError("外部模型网关 API Key 未配置")
         url = _chat_completions_url(endpoint)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        with httpx.Client(
-            timeout=self.timeout_seconds,
-            transport=self.transport,
-            headers=headers,
-        ) as client:
-            for attempt in range(3):
-                try:
-                    response = client.post(
-                        url,
-                        json={
-                            "model": route.model,
-                            "messages": messages,
-                            "temperature": 0.1,
-                        },
-                    )
-                    break
-                except httpx.TransportError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(self.retry_delay_seconds * (attempt + 1))
-            try:
-                response.raise_for_status()
-                payload = response.json()
-            except httpx.HTTPStatusError as exc:
-                raise ValueError(
-                    f"模型网关请求失败（HTTP {exc.response.status_code}）"
-                ) from None
-            except ValueError:
-                raise ValueError("模型网关返回格式无效") from None
+        request_payload = {
+            "model": route.model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        response = None
+        backend = public_http_backend()
+        if backend != "curl" or self.transport is not None:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                transport=self.transport,
+                headers=headers,
+            ) as client:
+                for attempt in range(3):
+                    try:
+                        response = client.post(url, json=request_payload)
+                        break
+                    except httpx.TransportError:
+                        if attempt == 2:
+                            if backend != "auto" or self.transport is not None:
+                                raise
+                            break
+                        time.sleep(self.retry_delay_seconds * (attempt + 1))
+        if response is None:
+            hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+            response = curl_request(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+                timeout=self.timeout_seconds,
+                follow_redirects=True,
+                allowed_hosts={hostname},
+                max_bytes=20 * 1024 * 1024,
+            )
+        if response.status_code >= 400:
+            raise ValueError(f"模型网关请求失败（HTTP {response.status_code}）")
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError("模型网关返回格式无效") from None
         try:
             return str(payload["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError) as exc:
@@ -401,14 +432,6 @@ def parse_qualification_analysis(content: str) -> dict:
     return {"matches": matches}
 
 
-def parse_financial_risk_analysis(content: str) -> dict:
-    payload = parse_json_object(content)
-    return {
-        "risk_factors": _string_list(payload, "risk_factors"),
-        "parameter_suggestions": _string_list(payload, "parameter_suggestions"),
-    }
-
-
 def parse_project_package_analysis(content: str) -> dict:
     payload = parse_json_object(content)
     summary = payload.get("summary")
@@ -449,15 +472,19 @@ def build_grounded_prompt(*, task: str, tender_text: str) -> str:
 
 async def fetch_public_html(url: str, *, timeout_seconds: float = 15.0) -> str:
     validate_public_source_url(url, resolve_dns=True)
-    async with httpx.AsyncClient(
+    hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+    response = await request_public_url(
+        url,
         timeout=timeout_seconds,
         follow_redirects=True,
         headers={"User-Agent": "ZhonghuiBidAgent/0.1 (internal public-data monitor)"},
-    ) as client:
-        response = await client.get(url)
-        validate_public_source_url(str(response.url), resolve_dns=True)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "")
-        if "text/html" not in content_type:
-            raise ValueError("信息源返回的不是 HTML 页面")
-        return response.text
+        allowed_hosts={hostname},
+        max_bytes=20 * 1024 * 1024,
+    )
+    validate_public_source_url(str(response.url), resolve_dns=True)
+    if response.status_code >= 400:
+        raise ValueError(f"信息源返回 HTTP {response.status_code}")
+    content_type = response.headers.get("content-type", "")
+    if "text/html" not in content_type:
+        raise ValueError("信息源返回的不是 HTML 页面")
+    return response.text

@@ -21,7 +21,7 @@ export function ManualImportDialog({
     external_id: "",
     title: "",
     region: "合肥市",
-    amountWan: "1000",
+    amountWan: "",
     deadline: initialDeadline,
     source_url: "",
   });
@@ -89,7 +89,7 @@ export function ManualImportDialog({
           <div className="form-grid">
             <label className="field-label">公告编号<input aria-label="公告编号" value={form.external_id} onChange={(event) => update("external_id", event.target.value)} required /></label>
             <label className="field-label">地区<input value={form.region} onChange={(event) => update("region", event.target.value)} required /></label>
-            <label className="field-label">金额（万元）<input type="number" min="1000" step="1" value={form.amountWan} onChange={(event) => update("amountWan", event.target.value)} required /></label>
+            <label className="field-label">金额（万元）<input type="number" min="0.01" step="0.01" value={form.amountWan} onChange={(event) => update("amountWan", event.target.value)} required /></label>
             <label className="field-label">投标截止时间<input type="datetime-local" value={form.deadline} onChange={(event) => update("deadline", event.target.value)} required /></label>
           </div>
           <label className="field-label">公告原文地址（选填）<input type="url" value={form.source_url} onChange={(event) => update("source_url", event.target.value)} placeholder="https://" /></label>

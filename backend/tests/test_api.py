@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 from importlib import import_module
 from io import BytesIO
 
 import pytest
 from docx import Document
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
+
+from app.database import Database
+from seed_data import TEST_PASSWORD, seed_test_database
 
 
 def build_client(
@@ -17,15 +22,22 @@ def build_client(
     agent_dispatcher=None,
     agent_execution_mode=None,
     model_gateway=None,
+    anhui_group_adapter=None,
+    regional_adapters=None,
 ) -> TestClient:
     try:
         create_app = import_module("app.main").create_app
     except ImportError as exc:
         pytest.fail(f"API application is not implemented: {exc}")
-    kwargs = {
-        "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-        "seed": True,
-    }
+    database_url = f"sqlite:///{tmp_path / 'test.db'}"
+    database = Database(database_url)
+    database.create_all()
+    with database.session() as session:
+        seed_test_database(
+            session,
+            password=os.getenv("INITIAL_ADMIN_PASSWORD", TEST_PASSWORD),
+        )
+    kwargs = {"database_url": database_url}
     if source_fetcher is not None:
         kwargs["source_fetcher"] = source_fetcher
     if storage_root is not None:
@@ -36,8 +48,249 @@ def build_client(
         kwargs["agent_execution_mode"] = agent_execution_mode
     if model_gateway is not None:
         kwargs["model_gateway"] = model_gateway
+    if anhui_group_adapter is not None:
+        kwargs["anhui_group_adapter"] = anhui_group_adapter
+    if regional_adapters is not None:
+        kwargs["regional_adapters"] = regional_adapters
     app = create_app(**kwargs)
     return TestClient(app)
+
+
+def docx_bytes(text: str) -> bytes:
+    document = Document()
+    document.add_paragraph(text)
+    stream = BytesIO()
+    document.save(stream)
+    return stream.getvalue()
+
+
+def xlsx_bytes(value: str) -> bytes:
+    workbook = Workbook()
+    workbook.active.append([value])
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
+
+
+def test_opportunity_center_exposes_safe_model_runtime_status(tmp_path):
+    class ConfiguredGateway:
+        def configuration_status(self):
+            return {
+                "configured": True,
+                "endpoint": "gateway.example.cn",
+                "model": "gpt-5.6-terra",
+            }
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        model_gateway=ConfiguredGateway(),
+    ) as client:
+        collector = login(client, "neiqin")
+
+        response = client.get("/api/opportunities/model-status", headers=collector)
+
+        assert response.status_code == 200
+        assert set(response.json()) == {
+            "configured",
+            "endpoint",
+            "model",
+            "status",
+            "running_tasks",
+            "pending_opportunities",
+            "last_call_at",
+            "last_call_success",
+            "last_route",
+            "last_purpose",
+        }
+        assert "api_key" not in response.text.lower()
+        assert response.json()["status"] == "configured_unverified"
+        assert response.json()["last_call_at"] is None
+
+
+def test_collector_can_submit_anhui_group_source_url_for_collection(tmp_path):
+    hefei = import_module("app.hefei")
+    target = __import__("datetime").date(2026, 9, 14)
+    detail_url = (
+        "https://www.ahggzyjt.com/jiaoyxx/020001/020001003/20260914/"
+        "5257d1f4-725a-488c-add6-f9b57a02cbe6.html"
+    )
+
+    class FakeAdapter:
+        async def notices_from_url(self, source_url, *, target_date):
+            assert source_url == detail_url
+            assert target_date == target
+            return [
+                hefei.HefeiNotice(
+                    external_id="5257d1f4-725a-488c-add6-f9b57a02cbe6",
+                    title="安徽道路绿化工程",
+                    region="安徽省",
+                    project_number="AH-001",
+                    published_at=hefei.datetime(2026, 9, 14, tzinfo=hefei.SHANGHAI),
+                    source_url=detail_url,
+                )
+            ]
+
+        async def fetch_detail(self, _notice):
+            return hefei.HefeiDetail(
+                html_snapshot="<main>安徽道路绿化工程</main>",
+                text="安徽道路绿化工程",
+                project_number="AH-001",
+                tenderer="安徽建设单位",
+                location="安徽省合肥市",
+                amount=20_000_000,
+                deadline=None,
+                scope="道路绿化",
+                qualification_text="企业须具备类似项目业绩。",
+                evaluation_criteria_text="企业荣誉和人员证书参与评分。",
+                attachments=[
+                    hefei.HefeiAttachment(
+                        "招标文件.pdf",
+                        "https://www.ahggzyjt.com/download/tender.pdf",
+                        "tender-1",
+                    )
+                ],
+            )
+
+        async def download_pdf(self, _attachment):
+            return b"%PDF-1.4\nvalid"
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        anhui_group_adapter=FakeAdapter(),
+    ) as client:
+        collector = login(client, "neiqin")
+        writer = login(client, "bianzhi")
+        forbidden = client.post(
+            "/api/opportunities/source-collection",
+            headers=writer,
+            json={"source_url": detail_url},
+        )
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": detail_url},
+        )
+
+        assert forbidden.status_code == 403
+        assert response.status_code == 201
+        assert response.json()["next_step"] == "scheduled_due_diligence_0910"
+        opportunities = client.get("/api/opportunities", headers=collector).json()
+        imported = next(
+            item for item in opportunities if item["source_code"] == "ahggzyjt"
+        )
+        assert imported["due_diligence_status"] == "pending"
+        assert imported["collection_status"] == "complete"
+
+
+def test_collector_can_submit_maanshan_source_url_for_collection(tmp_path):
+    hefei = import_module("app.hefei")
+    source_url = (
+        "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/trade_info.html"
+    )
+    detail_url = (
+        "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/20260915/notice-1.html"
+    )
+
+    class FakeAdapter:
+        async def notices_from_url(self, received_url, *, target_date):
+            assert received_url == source_url
+            assert target_date.isoformat() == "2026-09-15"
+            return [
+                hefei.HefeiNotice(
+                    external_id="notice-1",
+                    title="马鞍山市道路绿化工程",
+                    region="马鞍山市",
+                    project_number="MAS-001",
+                    published_at=hefei.datetime(
+                        2026, 9, 15, tzinfo=hefei.SHANGHAI
+                    ),
+                    source_url=detail_url,
+                )
+            ]
+
+        async def fetch_detail(self, _notice):
+            return hefei.HefeiDetail(
+                html_snapshot="<main>马鞍山市道路绿化工程</main>",
+                text="马鞍山市道路绿化工程",
+                project_number="MAS-001",
+                tenderer="马鞍山建设单位",
+                location="马鞍山市",
+                amount=20_000_000,
+                deadline=None,
+                scope="道路绿化",
+                qualification_text="企业须具备类似项目业绩。",
+                evaluation_criteria_text="企业荣誉和人员证书参与评分。",
+                attachments=[],
+            )
+
+        async def download_pdf(self, _attachment):
+            raise AssertionError("没有附件时不应下载")
+
+    with build_client(
+        tmp_path,
+        storage_root=tmp_path / "objects",
+        regional_adapters={"maanshan": FakeAdapter()},
+    ) as client:
+        collector = login(client, "neiqin")
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": source_url, "target_date": "2026-09-15"},
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["completed_steps"] == ["collect:maanshan"]
+        opportunities = client.get("/api/opportunities", headers=collector).json()
+        assert any(item["source_code"] == "maanshan" for item in opportunities)
+
+
+def test_manual_source_collection_rejects_unregistered_domain(tmp_path):
+    with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        response = client.post(
+            "/api/opportunities/source-collection",
+            headers=collector,
+            json={"source_url": "https://example.com/tender/list.html"},
+        )
+
+        assert response.status_code == 422
+        assert "暂不支持该信源" in response.json()["detail"]
+
+
+def test_source_registry_exposes_five_daily_collection_sources(tmp_path):
+    with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        sources = client.get("/api/sources", headers=collector).json()
+
+        assert {source["code"] for source in sources} == {
+            "hefei",
+            "ahggzyjt",
+            "maanshan",
+            "luan",
+            "chuzhou",
+        }
+        assert all(source["crawl_interval_minutes"] == 1440 for source in sources if source["code"] != "hefei")
+        assert next(source for source in sources if source["code"] == "hefei")["crawl_interval_minutes"] == 60
+
+
+def test_admin_can_persist_source_schedule_without_exposing_disabled_source_to_collector(tmp_path):
+    with build_client(tmp_path) as client:
+        admin = login(client, "admin")
+        collector = login(client, "neiqin")
+        response = client.patch(
+            "/api/sources/hefei",
+            headers=admin,
+            json={"enabled": False, "crawl_interval_minutes": 30},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"code": "hefei", "enabled": False, "crawl_interval_minutes": 30}
+        assert "hefei" not in {source["code"] for source in client.get("/api/sources", headers=collector).json()}
+        saved = next(source for source in client.get("/api/sources", headers=admin).json() if source["code"] == "hefei")
+        assert saved["crawl_interval_minutes"] == 30
+        assert saved["enabled"] is False
 
 
 def login(client: TestClient, username: str) -> dict[str, str]:
@@ -70,7 +323,7 @@ def test_seeded_workbench_is_role_aware_and_auditable(tmp_path):
 
 
 def test_api_enforces_three_gates_and_invalidates_approval_after_revision(tmp_path):
-    with build_client(tmp_path) as client:
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
         collector = login(client, "neiqin")
         manager = login(client, "fuzeren")
         writer = login(client, "bianzhi")
@@ -97,6 +350,21 @@ def test_api_enforces_three_gates_and_invalidates_approval_after_revision(tmp_pa
             f"/api/opportunities/{opportunity_id}/materials/confirm", headers=writer
         ).json()["status"] == "drafting"
 
+        forbidden_reopen = client.post(
+            f"/api/opportunities/{opportunity_id}/materials/reopen", headers=collector
+        )
+        assert forbidden_reopen.status_code == 403
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/materials/reopen", headers=writer
+        ).json()["status"] == "material_confirmation"
+        assert any(
+            item["action"] == "workflow.materials_reopened"
+            for item in client.get("/api/admin/audit", headers=manager).json()
+        )
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/materials/confirm", headers=writer
+        ).json()["status"] == "drafting"
+
         draft = client.post(
             f"/api/opportunities/{opportunity_id}/draft",
             headers=writer,
@@ -104,6 +372,11 @@ def test_api_enforces_three_gates_and_invalidates_approval_after_revision(tmp_pa
         )
         assert draft.status_code == 200
         version_id = draft.json()["current_version"]["id"]
+
+        blocked_reopen = client.post(
+            f"/api/opportunities/{opportunity_id}/materials/reopen", headers=writer
+        )
+        assert blocked_reopen.status_code == 409
 
         reviewed = client.post(
             f"/api/opportunities/{opportunity_id}/review", headers=writer
@@ -136,6 +409,153 @@ def test_api_enforces_three_gates_and_invalidates_approval_after_revision(tmp_pa
         assert any(event["action"] == "workflow.approval_invalidated" for event in events)
 
 
+def test_human_review_archives_revision_material_without_leaking_remarks_to_audit(tmp_path):
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+        assert client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin).json()["status"] == "ready_for_decision"
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/decision",
+            headers=admin,
+            json={"approve": True, "reason": "同意投标"},
+        ).json()["status"] == "material_confirmation"
+        assert client.post(f"/api/opportunities/{opportunity_id}/materials/confirm", headers=admin).json()["status"] == "drafting"
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/draft",
+            headers=admin,
+            json={"notes": "生成初稿"},
+        ).json()["status"] == "ai_review"
+        assert client.post(f"/api/opportunities/{opportunity_id}/review", headers=admin).json()["status"] == "final_review"
+
+        remarks = "核实项目经理业绩，并删除项目地域名称"
+        rework = client.post(
+            f"/api/opportunities/{opportunity_id}/human-review",
+            headers=admin,
+            files=[
+                ("action", (None, "revise")),
+                ("remarks", (None, remarks)),
+                ("file", ("人工修改标书.docx", b"revised bid", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+            ],
+        )
+
+        assert rework.status_code == 200, rework.text
+        assert rework.json()["status"] == "drafting"
+        revision_files = [
+            attachment
+            for attachment in rework.json()["notice_files"]
+            if attachment.get("file_category") == "human_review_revision"
+        ]
+        assert {attachment["original_filename"] for attachment in revision_files} == {
+            "人工修改标书.docx",
+            "人工审核-标书修改意见.txt",
+        }
+        audit_rows = client.get("/api/admin/audit", headers=admin).json()
+        event = next(item for item in audit_rows if item["action"] == "workflow.human_review_rework_requested")
+        assert event["detail"]["uploaded_file_count"] == 1
+        assert event["detail"]["remarks_length"] == len(remarks)
+        assert remarks not in json.dumps(event, ensure_ascii=False)
+
+
+def test_human_review_approval_binds_the_current_bid_version(tmp_path):
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+        client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
+        client.post(
+            f"/api/opportunities/{opportunity_id}/decision",
+            headers=admin,
+            json={"approve": True, "reason": "同意投标"},
+        )
+        client.post(f"/api/opportunities/{opportunity_id}/materials/confirm", headers=admin)
+        draft = client.post(
+            f"/api/opportunities/{opportunity_id}/draft",
+            headers=admin,
+            json={"notes": "生成初稿"},
+        ).json()
+        client.post(f"/api/opportunities/{opportunity_id}/review", headers=admin)
+
+        approved = client.post(
+            f"/api/opportunities/{opportunity_id}/human-review",
+            headers=admin,
+            files=[
+                ("action", (None, "approve")),
+                ("remarks", (None, "人工审核通过")),
+            ],
+        )
+
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["status"] == "ready_to_upload"
+        assert approved.json()["final_approval"]["version_id"] == draft["current_version"]["id"]
+        audit_rows = client.get("/api/admin/audit", headers=admin).json()
+        assert any(item["action"] == "workflow.human_review_approved" for item in audit_rows)
+
+
+def test_manual_email_delivery_requires_confirmation_and_archives_to_submitted_bucket(tmp_path):
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+        client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
+        client.post(
+            f"/api/opportunities/{opportunity_id}/decision",
+            headers=admin,
+            json={"approve": True, "reason": "同意投标"},
+        )
+        client.post(f"/api/opportunities/{opportunity_id}/materials/confirm", headers=admin)
+        client.post(
+            f"/api/opportunities/{opportunity_id}/draft",
+            headers=admin,
+            json={"notes": "生成初稿"},
+        )
+        client.post(f"/api/opportunities/{opportunity_id}/review", headers=admin)
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/human-review",
+            headers=admin,
+            files=[("action", (None, "approve")), ("remarks", (None, "人工审核通过"))],
+        ).json()["status"] == "ready_to_upload"
+
+        rejected = client.post(
+            f"/api/opportunities/{opportunity_id}/mark-uploaded",
+            headers=admin,
+            json={"delivery_channel": "email", "email_delivered": False},
+        )
+        assert rejected.status_code == 422
+        assert "确认邮箱已投递" in rejected.json()["detail"]
+
+        archived = client.post(
+            f"/api/opportunities/{opportunity_id}/mark-uploaded",
+            headers=admin,
+            json={"delivery_channel": "email", "email_delivered": True},
+        )
+        assert archived.status_code == 200
+        assert archived.json()["status"] == "submitted"
+
+        audit_rows = client.get("/api/admin/audit", headers=admin).json()
+        event = next(item for item in audit_rows if item["action"] == "workflow.uploaded_manually")
+        assert event["detail"] == {"delivery_channel": "email", "email_delivered": True}
+        dashboard = client.get("/api/dashboard", headers=admin).json()
+        assert opportunity_id in {item["id"] for item in dashboard["work_buckets"]["submitted"]}
+
+
+def test_followable_project_can_be_archived_with_an_audit_event(tmp_path):
+    with build_client(tmp_path) as client:
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+        assert client.post(f"/api/opportunities/{opportunity_id}/archive", headers=admin).status_code == 409
+        client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
+        assert client.post(
+            f"/api/opportunities/{opportunity_id}/decision",
+            headers=admin,
+            json={"approve": True, "reason": "同意投标"},
+        ).json()["status"] == "material_confirmation"
+
+        archived = client.post(f"/api/opportunities/{opportunity_id}/archive", headers=admin)
+        assert archived.status_code == 200
+        assert archived.json()["status"] == "archived"
+        assert client.post(f"/api/opportunities/{opportunity_id}/archive", headers=admin).status_code == 409
+        audit_rows = client.get("/api/admin/audit", headers=admin).json()
+        assert any(item["action"] == "workflow.followable_archived" for item in audit_rows)
+
+
 def test_manual_import_updates_existing_notice_instead_of_creating_duplicate(tmp_path):
     with build_client(tmp_path) as client:
         collector = login(client, "neiqin")
@@ -158,7 +578,6 @@ def test_manual_import_updates_existing_notice_instead_of_creating_duplicate(tmp
         assert updated.json()["id"] == created.json()["id"]
         assert updated.json()["notice_version"] == 2
         assert updated.json()["qualification"]["overall"] == "insufficient_data"
-        assert updated.json()["financial"]["recommendation"] == "needs_data"
         matching = [
             item
             for item in client.get("/api/opportunities", headers=collector).json()
@@ -200,7 +619,7 @@ def test_opportunity_api_exposes_collection_fields_and_filters_without_breaking_
         assert [candidate["id"] for candidate in filtered.json()] == [item["id"]]
 
 
-def test_screening_review_requires_reason_for_conflict_or_uncertain_and_respects_qualification(tmp_path):
+def test_screening_review_is_independent_of_relevance_and_respects_qualification(tmp_path):
     from sqlalchemy import select
 
     from app.database import Database
@@ -213,31 +632,22 @@ def test_screening_review_requires_reason_for_conflict_or_uncertain_and_respects
         database = Database(database_url)
         with database.session() as db:
             item = db.get(Opportunity, opportunity_id)
-            item.relevance_verdict = "uncertain"
             item.due_diligence_status = "completed"
             item.qualification_overall = "insufficient_data"
             db.commit()
 
-        missing_reason = client.post(
+        accepted = client.post(
             f"/api/opportunities/{opportunity_id}/screening-review",
             headers=collector,
             json={"action": "follow_up", "reason": ""},
         )
-        accepted = client.post(
-            f"/api/opportunities/{opportunity_id}/screening-review",
-            headers=collector,
-            json={"action": "follow_up", "reason": "现场范围包含景观绿化，继续补证"},
-        )
 
-        assert missing_reason.status_code == 422
-        assert "理由" in missing_reason.json()["detail"]
         assert accepted.status_code == 200
         assert accepted.json()["status"] == "needs_data"
         assert accepted.json()["screening_review_status"] == "follow_up"
 
         with database.session() as db:
             item = db.get(Opportunity, opportunity_id)
-            item.relevance_verdict = "not_matched"
             item.qualification_overall = "not_met"
             item.status = "discovered"
             item.screening_review_status = "pending"
@@ -256,6 +666,57 @@ def test_screening_review_requires_reason_for_conflict_or_uncertain_and_respects
         assert ignored.status_code == 200
         assert ignored.json()["status"] == "archived"
         assert ignored.json()["screening_review_status"] == "ignored"
+
+
+def test_screening_details_edit_and_follow_up_move_a_discovery_lead_to_followable(tmp_path):
+    from app.models import Opportunity
+
+    database_url = f"sqlite:///{tmp_path / 'test.db'}"
+    with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=collector).json()[0]["id"]
+        database = Database(database_url)
+        with database.session() as db:
+            item = db.get(Opportunity, opportunity_id)
+            item.relevance_verdict = "matched"
+            item.qualification_overall = "met"
+            item.status = "discovered"
+            item.screening_review_status = "pending"
+            db.commit()
+
+        updated = client.put(
+            f"/api/opportunities/{opportunity_id}/screening-details",
+            headers=collector,
+            json={
+                "title": "人工核对后的道路绿化工程",
+                "region": "合肥市包河区",
+                "amount": 38_000_000,
+                "deadline": "2026-10-02T09:30:00+08:00",
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["title"] == "人工核对后的道路绿化工程"
+        assert updated.json()["region"] == "合肥市包河区"
+
+        followed = client.post(
+            f"/api/opportunities/{opportunity_id}/screening-review",
+            headers=collector,
+            json={"action": "follow_up", "reason": "人工核对后继续跟进"},
+        )
+        assert followed.status_code == 200, followed.text
+        assert followed.json()["status"] == "ready_for_decision"
+
+        dashboard = client.get("/api/dashboard", headers=collector).json()
+        assert opportunity_id not in {item["id"] for item in dashboard["work_buckets"]["discovered"]}
+        assert opportunity_id in {item["id"] for item in dashboard["work_buckets"]["followable"]}
+        audit_rows = client.get("/api/admin/audit", headers=admin).json()
+        assert any(
+            item["action"] == "opportunity.screening_details_updated"
+            and item["entity_id"] == str(opportunity_id)
+            and item["detail"] == {"fields": ["title", "region", "amount", "deadline"]}
+            for item in audit_rows
+        )
 
 
 def test_confirm_is_compatible_follow_up_entry_and_does_not_bypass_hard_qualification(tmp_path):
@@ -297,12 +758,14 @@ def test_manual_agent_run_accepts_target_date_for_backfill(tmp_path):
         response = client.post(
             "/api/agents/run",
             headers=collector,
-            json={"target_date": "2026-08-24"},
+            json={"target_date": "2026-08-24", "min_amount": 5_000_000, "max_amount": 30_000_000},
         )
 
         assert response.status_code == 200
         assert response.json()["payload"]["target_date"] == "2026-08-24"
-        assert dispatched == [("daily", response.json()["id"])]
+        assert response.json()["payload"]["min_amount"] == 5_000_000
+        assert response.json()["payload"]["max_amount"] == 30_000_000
+        assert dispatched == [("daily_collect", response.json()["id"])]
 
 
 def test_manual_notice_upload_stores_files_and_starts_at_material_confirmation(tmp_path):
@@ -335,7 +798,6 @@ def test_manual_notice_upload_stores_files_and_starts_at_material_confirmation(t
         assert item["status"] == "material_confirmation"
         assert item["intake_mode"] == "manual_due_diligence"
         assert item["qualification"]["overall"] == "insufficient_data"
-        assert item["financial"]["recommendation"] == "needs_data"
         assert [attachment["original_filename"] for attachment in item["notice_files"]] == [
             "招标公告.pdf",
             "工程量清单.xlsx",
@@ -356,6 +818,80 @@ def test_manual_notice_upload_stores_files_and_starts_at_material_confirmation(t
             "ai_screening",
             "human_bid_decision",
         ]
+
+
+def test_writer_can_upload_project_background_materials_by_category(tmp_path):
+    storage_root = tmp_path / "objects"
+    with build_client(tmp_path, storage_root=storage_root) as client:
+        admin = login(client, "admin")
+        writer = login(client, "bianzhi")
+        manager = login(client, "fuzeren")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+
+        forbidden = client.post(
+            f"/api/opportunities/{opportunity_id}/background-files",
+            headers=manager,
+            data={"file_category": "drawings"},
+            files={"file": ("平面图.dwg", b"drawing", "application/octet-stream")},
+        )
+        assert forbidden.status_code == 403
+
+        uploaded = client.post(
+            f"/api/opportunities/{opportunity_id}/background-files",
+            headers=writer,
+            data={"file_category": "site_survey_photos"},
+            files=[
+                ("file", ("现场照片.jpg", b"photo", "image/jpeg")),
+                ("file", ("踏勘说明.txt", b"site notes", "text/plain")),
+            ],
+        )
+
+        assert uploaded.status_code == 200, uploaded.text
+        attachments = [
+            item
+            for item in uploaded.json()["notice_files"]
+            if item["file_category"] == "site_survey_photos"
+        ]
+        assert {item["original_filename"] for item in attachments} == {
+            "现场照片.jpg",
+            "踏勘说明.txt",
+        }
+        photo = next(item for item in attachments if item["original_filename"] == "现场照片.jpg")
+        downloaded = client.get(
+            f"/api/opportunities/{opportunity_id}/files/{photo['id']}",
+            headers=writer,
+        )
+        assert downloaded.status_code == 200
+        assert downloaded.content == b"photo"
+        requirements = client.post(
+            f"/api/opportunities/{opportunity_id}/background-files",
+            headers=writer,
+            data={"file_category": "construction_organization_requirements"},
+            files={"file": ("施工组织设计要求.docx", b"organization requirements", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        assert requirements.status_code == 200, requirements.text
+        requirement = next(
+            item
+            for item in requirements.json()["notice_files"]
+            if item["file_category"] == "construction_organization_requirements"
+        )
+        requirement_download = client.get(
+            f"/api/opportunities/{opportunity_id}/files/{requirement['id']}",
+            headers=writer,
+        )
+        assert requirement_download.status_code == 200
+        assert requirement_download.content == b"organization requirements"
+        events = client.get("/api/admin/audit", headers=admin).json()
+        assert any(
+            event["action"] == "opportunity.background_material_uploaded"
+            and event["entity_id"] == str(opportunity_id)
+            and event["detail"] == {
+                "file_category": "site_survey_photos",
+                "file_count": 2,
+                "total_bytes": len(b"photo") + len(b"site notes"),
+            }
+            for event in events
+        )
 
 
 def test_dashboard_returns_eight_clickable_work_buckets_with_matching_counts(tmp_path):
@@ -415,7 +951,7 @@ def test_dashboard_returns_eight_clickable_work_buckets_with_matching_counts(tmp
 
 
 def test_generated_bid_package_exports_a_real_docx(tmp_path):
-    with build_client(tmp_path) as client:
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
         collector = login(client, "neiqin")
         manager = login(client, "fuzeren")
         writer = login(client, "bianzhi")
@@ -447,38 +983,6 @@ def test_generated_bid_package_exports_a_real_docx(tmp_path):
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         )
         assert exported.content[:2] == b"PK"
-
-
-def test_financial_assessment_api_persists_inputs_and_audits_recalculation(tmp_path):
-    with build_client(tmp_path) as client:
-        admin = login(client, "admin")
-        manager = login(client, "fuzeren")
-        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
-        payload = {
-            "contract_revenue": 28_600_000,
-            "tax": 2_574_000,
-            "direct_cost": 17_000_000,
-            "management_cost": 1_500_000,
-            "bond_and_financing_cost": 450_000,
-            "risk_reserve": 700_000,
-            "bid_cost": 180_000,
-            "probabilities": {"low": 0.12, "base": 0.22, "high": 0.32},
-            "minimum_margin": 0.18,
-        }
-
-        response = client.put(
-            f"/api/opportunities/{opportunity_id}/financial-assessment",
-            headers=admin,
-            json=payload,
-        )
-
-        assert response.status_code == 200, response.text
-        financial = response.json()["financial"]
-        assert financial["status"] == "complete"
-        assert financial["inputs"]["contract_revenue"] == 28_600_000
-        assert set(financial["scenarios"]) == {"low", "base", "high"}
-        events = client.get("/api/admin/audit", headers=manager).json()
-        assert any(event["action"] == "financial.recalculated" for event in events)
 
 
 def test_enterprise_evidence_is_admin_managed_and_audited(tmp_path):
@@ -514,7 +1018,7 @@ def test_enterprise_evidence_is_admin_managed_and_audited(tmp_path):
         )
 
 
-def test_manager_must_explain_override_of_do_not_recommend_result(tmp_path):
+def test_manager_decision_does_not_depend_on_legacy_financial_result(tmp_path):
     with build_client(tmp_path) as client:
         admin = login(client, "admin")
         collector = login(client, "neiqin")
@@ -537,19 +1041,12 @@ def test_manager_must_explain_override_of_do_not_recommend_result(tmp_path):
         )
         client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=collector)
 
-        rejected = client.post(
+        accepted = client.post(
             f"/api/opportunities/{opportunity_id}/decision",
             headers=manager,
             json={"approve": True, "reason": ""},
         )
-        accepted = client.post(
-            f"/api/opportunities/{opportunity_id}/decision",
-            headers=manager,
-            json={"approve": True, "reason": "战略客户项目，负责人确认承担偏差"},
-        )
 
-        assert rejected.status_code == 422
-        assert "理由" in rejected.json()["detail"]
         assert accepted.status_code == 200
         assert accepted.json()["status"] == "material_confirmation"
 
@@ -591,23 +1088,26 @@ def test_enterprise_evidence_file_is_stored_with_hash_and_can_be_downloaded(tmp_
         admin = login(client, "admin")
         collector = login(client, "neiqin")
         evidence_id = client.get("/api/enterprise/evidence", headers=admin).json()[0]["id"]
-        content = b"%PDF-1.4\nverified qualification evidence\n"
+        content = docx_bytes("建筑工程施工总承包资质，证书编号 A-001。")
 
         forbidden = client.post(
             f"/api/enterprise/evidence/{evidence_id}/file",
             headers=collector,
-            files={"file": ("qualification.pdf", content, "application/pdf")},
+            files={"file": ("qualification.docx", content, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         )
         uploaded = client.post(
             f"/api/enterprise/evidence/{evidence_id}/file",
             headers=admin,
-            files={"file": ("qualification.pdf", content, "application/pdf")},
+            files={"file": ("qualification.docx", content, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         )
 
         assert forbidden.status_code == 403
         assert uploaded.status_code == 200, uploaded.text
-        assert uploaded.json()["source_file"] == "qualification.pdf"
+        assert uploaded.json()["source_file"] == "qualification.docx"
         assert len(uploaded.json()["metadata"]["sha256"]) == 64
+        assert uploaded.json()["status"] == "valid"
+        assert uploaded.json()["metadata"]["auto_approval"]["status"] == "approved"
+        assert uploaded.json()["metadata"]["attachments"][-1]["reference_status"] == "indexed"
         downloaded = client.get(
             f"/api/enterprise/evidence/{evidence_id}/file", headers=collector
         )
@@ -820,6 +1320,8 @@ def test_project_package_rejects_unsafe_relative_path(tmp_path):
 
 
 def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tmp_path):
+    contract = docx_bytes("滨湖新区道路绿化提升项目施工合同，合同金额 2860 万元。")
+    bill = xlsx_bytes("乔木栽植 120 株")
     with build_client(tmp_path, storage_root=tmp_path / "objects") as client:
         admin = login(client, "admin")
         payload = {
@@ -845,10 +1347,10 @@ def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tm
             "/api/enterprise/project-packages/folder",
             headers=admin,
             files=[
-                ("file", ("招标文件.pdf", b"%PDF-1.4\nfolder package", "application/pdf")),
-                ("file", ("工程量清单.xlsx", b"PK\x03\x04sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                ("file", ("施工合同.docx", contract, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+                ("file", ("工程量清单.xlsx", bill, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
                 ("file", ("现场照片.jpg", b"\xff\xd8\xffphoto", "image/jpeg")),
-                ("relative_path", (None, "滨湖项目/招标文件/招标文件.pdf")),
+                ("relative_path", (None, "滨湖项目/合同/施工合同.docx")),
                 ("relative_path", (None, "滨湖项目/清单/工程量清单.xlsx")),
                 ("relative_path", (None, "滨湖项目/现场资料/现场照片.jpg")),
                 ("payload", (None, json.dumps(payload, ensure_ascii=False))),
@@ -861,26 +1363,28 @@ def test_project_folder_upload_creates_one_package_and_reads_the_whole_folder(tm
         ingestion = package["metadata"]["ingestion"]
         assert package["name"] == "滨湖新区道路绿化提升项目"
         assert [item["relative_path"] for item in attachments] == [
-            "滨湖项目/招标文件/招标文件.pdf",
+            "滨湖项目/合同/施工合同.docx",
             "滨湖项目/清单/工程量清单.xlsx",
             "滨湖项目/现场资料/现场照片.jpg",
         ]
         assert ingestion["folder_name"] == "滨湖项目"
         assert ingestion["file_count"] == 3
         assert len(ingestion["manifest_hash"]) == 64
-        assert ingestion["status"] == "ready_for_review"
+        assert ingestion["status"] == "ready_with_warnings"
+        assert package["status"] == "valid"
+        assert package["metadata"]["auto_approval"]["status"] == "approved"
 
         evidence = client.get("/api/enterprise/evidence", headers=admin).json()
         assert sum(item["id"] == package["id"] for item in evidence) == 1
         runs = client.get("/api/agents/runs", headers=admin).json()
         task = next(run for run in runs if run["id"] == ingestion["task_id"])
         assert task["agent_type"] == "project_package_parse"
-        assert task["completed_steps"] == ["inventory", "parse", "assemble_context"]
-        assert task["status"] == "waiting_human"
+        assert task["completed_steps"] == ["inventory", "parse", "assemble_context", "analysis"]
+        assert task["status"] == "completed"
         assert task["result"]["file_count"] == 3
         assert len(task["result"]["files"]) == 3
         assert {item["relative_path"] for item in task["result"]["files"]} == {
-            "滨湖项目/招标文件/招标文件.pdf",
+            "滨湖项目/合同/施工合同.docx",
             "滨湖项目/清单/工程量清单.xlsx",
             "滨湖项目/现场资料/现场照片.jpg",
         }
@@ -995,8 +1499,30 @@ def test_incomplete_hard_qualification_enters_needs_data_after_collector_follow_
         assert response.json()["screening_review_status"] == "follow_up"
 
 
-def test_actual_bid_result_values_are_persisted_for_future_calibration(tmp_path):
+def test_followed_up_materials_can_move_directly_into_drafting(tmp_path):
     with build_client(tmp_path) as client:
+        collector = login(client, "neiqin")
+        writer = login(client, "bianzhi")
+        incomplete = next(
+            item
+            for item in client.get("/api/opportunities", headers=collector).json()
+            if item["qualification"]["overall"] == "insufficient_data"
+        )
+
+        assert client.post(
+            f"/api/opportunities/{incomplete['id']}/confirm", headers=collector
+        ).json()["status"] == "needs_data"
+
+        response = client.post(
+            f"/api/opportunities/{incomplete['id']}/materials/confirm", headers=writer
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "drafting"
+
+
+def test_actual_bid_result_values_are_persisted_for_future_calibration(tmp_path):
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
         admin = login(client, "admin")
         opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
         client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
@@ -1041,8 +1567,27 @@ def test_actual_bid_result_values_are_persisted_for_future_calibration(tmp_path)
 
 def test_qualification_reassessment_uses_only_enterprise_evidence_and_unblocks_gate(tmp_path):
     with build_client(tmp_path) as client:
+        admin = login(client, "admin")
         collector = login(client, "neiqin")
         writer = login(client, "bianzhi")
+        evidence_id = next(
+            item["id"]
+            for item in client.get("/api/enterprise/evidence", headers=admin).json()
+            if item["name"] == "市政公用工程施工总承包"
+        )
+        reviewed = client.post(
+            f"/api/enterprise/evidence/{evidence_id}/file",
+            headers=admin,
+            files={
+                "file": (
+                    "qualification.docx",
+                    docx_bytes("市政公用工程施工总承包资质"),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert reviewed.status_code == 200, reviewed.text
+        assert reviewed.json()["metadata"]["auto_approval"]["status"] == "approved"
         imported = client.post(
             "/api/opportunities/import",
             headers=collector,
@@ -1076,7 +1621,7 @@ def test_qualification_reassessment_uses_only_enterprise_evidence_and_unblocks_g
         assert forbidden.status_code == 403
         assert assessed.status_code == 200, assessed.text
         assert assessed.json()["qualification"]["overall"] == "met"
-        assert assessed.json()["qualification"]["items"][0]["evidence"] == "资质证书.pdf"
+        assert assessed.json()["qualification"]["items"][0]["evidence"] == "qualification.docx"
         confirmed = client.post(
             f"/api/opportunities/{imported['id']}/confirm", headers=collector
         )
@@ -1136,12 +1681,12 @@ def test_expired_enterprise_evidence_blocks_qualification_reassessment(tmp_path)
         )
 
         assert response.status_code == 200, response.text
-        assert response.json()["qualification"]["overall"] == "not_met"
-        assert response.json()["status"] == "archived"
+        assert response.json()["qualification"]["overall"] == "insufficient_data"
+        assert response.json()["status"] == "needs_data"
 
 
 def test_drafting_and_review_model_calls_are_auditable(tmp_path):
-    with build_client(tmp_path) as client:
+    with build_client(tmp_path, model_gateway=StructuredGateway()) as client:
         admin = login(client, "admin")
         opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
         client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
@@ -1168,9 +1713,55 @@ def test_drafting_and_review_model_calls_are_auditable(tmp_path):
         calls = response.json()
         assert [call["purpose"] for call in calls[:2]] == ["review", "draft"]
         assert all(call["opportunity_id"] == opportunity_id for call in calls[:2])
-        assert all(call["route"] == "local" for call in calls[:2])
+        assert all(call["route"] == "external" for call in calls[:2])
         assert all(len(call["input_hash"]) == 64 for call in calls[:2])
         assert all(len(call["output_hash"]) == 64 for call in calls[:2])
+
+
+def test_review_applies_human_rules_and_redacts_rule_text_from_audit(tmp_path):
+    gateway = StructuredGateway()
+    captured: dict[str, object] = {}
+    original_execute = gateway.execute
+
+    def capture_execute(**kwargs):
+        if kwargs["task"] == "review":
+            captured.update(kwargs)
+        return original_execute(**kwargs)
+
+    gateway.execute = capture_execute
+    rule_text = "不得出现公司名称；不得出现项目地域名称"
+    with build_client(tmp_path, model_gateway=gateway) as client:
+        admin = login(client, "admin")
+        opportunity_id = client.get("/api/opportunities", headers=admin).json()[0]["id"]
+        client.post(f"/api/opportunities/{opportunity_id}/confirm", headers=admin)
+        client.post(
+            f"/api/opportunities/{opportunity_id}/decision",
+            headers=admin,
+            json={"approve": True, "reason": "同意立项"},
+        )
+        client.post(f"/api/opportunities/{opportunity_id}/materials/confirm", headers=admin)
+        draft = client.post(
+            f"/api/opportunities/{opportunity_id}/draft",
+            headers=admin,
+            json={"notes": "施工组织设计初稿"},
+        )
+        assert draft.status_code == 200, draft.text
+        reviewed = client.post(
+            f"/api/opportunities/{opportunity_id}/review",
+            headers=admin,
+            json={"rules": rule_text, "roles": ["site_technical_lead", "evaluation_expert"]},
+        )
+        assert reviewed.status_code == 200, reviewed.text
+
+        assert rule_text in str(captured["task_instruction"])
+        assert "项目现场施工技术负责人" in str(captured["task_instruction"])
+        assert "评标专家" in str(captured["task_instruction"])
+        assert "manual_review_rules" in captured["sent_fields"]
+        events = client.get("/api/admin/audit", headers=admin).json()
+        event = next(item for item in events if item["action"] == "document.reviewed")
+        assert event["detail"]["manual_rule_count"] == 2
+        assert event["detail"]["manual_rules_hash"]
+        assert rule_text not in json.dumps(event, ensure_ascii=False)
 
 
 def test_manual_source_scan_is_dispatched_to_the_persistent_queue_in_celery_mode(tmp_path):
@@ -1192,7 +1783,7 @@ def test_manual_source_scan_is_dispatched_to_the_persistent_queue_in_celery_mode
         task = response.json()
         assert task["status"] == "queued"
         assert task["result"] == {}
-        assert dispatched == [("daily", task["id"])]
+        assert dispatched == [("daily_collect", task["id"])]
 
 
 def test_queue_dispatch_failure_is_persisted_for_manual_recovery(tmp_path):
@@ -1342,8 +1933,12 @@ class StructuredGateway:
                 },
                 ensure_ascii=False,
             ),
+            "draft": "测试模型生成的投标文件正文",
+            "review": "[]",
         }
-        content = outputs.get(task, kwargs["local_fallback"]())
+        if task not in outputs:
+            raise AssertionError(f"测试模型未配置任务输出: {task}")
+        content = outputs[task]
         return agents_module.ModelExecution(
             content=content,
             route="external",
@@ -1442,6 +2037,8 @@ def test_admin_can_inspect_and_test_model_gateway_without_secret_exposure(tmp_pa
             "configured": True,
             "endpoint": "gateway.example.cn",
             "model": "gpt5.6sol",
+            "data_classification": "restricted",
+            "external_calls_enabled": False,
         }
         assert test_response.status_code == 200
         assert test_response.json()["status"] == "connected"
@@ -1449,9 +2046,59 @@ def test_admin_can_inspect_and_test_model_gateway_without_secret_exposure(tmp_pa
         calls = client.get("/api/admin/model-calls", headers=admin).json()
         assert calls[0]["purpose"] == "connectivity"
         assert calls[0]["opportunity_id"] is None
+        runtime = client.get("/api/opportunities/model-status", headers=admin)
+        assert runtime.status_code == 200
+        assert runtime.json()["status"] == "connected"
+        assert runtime.json()["last_call_success"] is True
 
 
-def test_notice_qualification_and_financial_ai_are_structured_and_audited(tmp_path):
+def test_audit_and_model_call_errors_are_redacted(tmp_path):
+    from app.database import Database
+    from app.services import audit, record_model_call
+
+    database_url = f"sqlite:///{tmp_path / 'test.db'}"
+    with build_client(tmp_path) as client:
+        admin = login(client, "admin")
+        database = Database(database_url)
+        with database.session() as db:
+            audit(
+                db,
+                "agent.secret_probe",
+                entity_type="agent_task",
+                entity_id="redact-test",
+                detail={
+                    "api_key": "sk-test-secret-value",
+                    "prompt": "完整敏感提示词",
+                    "nested": {"authorization": "Bearer token-secret-value"},
+                    "message": "upstream error contains sk-test-secret-value",
+                },
+            )
+            record_model_call(
+                db,
+                purpose="connectivity",
+                opportunity_id=None,
+                document_version_id=None,
+                input_data={"prompt": "完整敏感提示词"},
+                output_data="",
+                sent_fields=["connectivity_probe"],
+                error="Authorization failed for sk-test-secret-value",
+                success=False,
+            )
+            db.commit()
+
+        audit_response = client.get("/api/admin/audit", headers=admin)
+        calls_response = client.get("/api/admin/model-calls", headers=admin)
+
+        assert audit_response.status_code == 200
+        assert calls_response.status_code == 200
+        serialized = audit_response.text + calls_response.text
+        assert "sk-test-secret-value" not in serialized
+        assert "Bearer token-secret-value" not in serialized
+        assert "完整敏感提示词" not in serialized
+        assert "完整提示词不入审计" in audit_response.text
+
+
+def test_notice_and_qualification_ai_are_structured_and_audited(tmp_path):
     gateway = StructuredGateway()
     with build_client(tmp_path, model_gateway=gateway) as client:
         admin = login(client, "admin")
@@ -1486,26 +2133,6 @@ def test_notice_qualification_and_financial_ai_are_structured_and_audited(tmp_pa
         assert qualification_item["verdict"] == "insufficient_data"
         assert qualification_item["ai_advice"]["evidence_name"] == "市政公用工程施工总承包"
 
-        financial = client.put(
-            f"/api/opportunities/{opportunity['id']}/financial-assessment",
-            headers=admin,
-            json={
-                "contract_revenue": 28_600_000,
-                "tax": 1_000_000,
-                "direct_cost": 20_000_000,
-                "management_cost": 1_000_000,
-                "bond_and_financing_cost": 500_000,
-                "risk_reserve": 500_000,
-                "bid_cost": 200_000,
-                "probabilities": {"low": 0.1, "base": 0.2, "high": 0.3},
-                "minimum_margin": 0.1,
-            },
-        )
-        assert financial.status_code == 200, financial.text
-        result = financial.json()["financial"]
-        assert result["scenarios"]["base"]["bid_roi"] != 999
-        assert result["ai_risk_analysis"]["risk_factors"] == ["苗木价格波动"]
-
         calls = client.get("/api/admin/model-calls", headers=admin).json()
         purposes = {call["purpose"] for call in calls}
-        assert {"notice_analysis", "qualification_analysis", "financial_risk_analysis"} <= purposes
+        assert {"notice_analysis", "qualification_analysis"} <= purposes

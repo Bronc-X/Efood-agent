@@ -121,6 +121,89 @@ def test_detail_parser_is_scoped_and_extracts_fields_and_only_tender_pdfs():
     assert 'data-id="tab-002001007"' not in detail.html_snapshot
 
 
+def test_evaluation_section_recognizes_business_document_detailed_review_heading():
+    module = hefei_module()
+
+    section = module._evaluation_criteria_section(
+        "商务文件详细评审\n企业业绩得2分，企业荣誉得1分。\n合同条款：按专用合同执行。"
+    )
+
+    assert section == "企业业绩得2分，企业荣誉得1分。"
+
+
+def test_detail_parser_accepts_bottom_extensionless_tender_pdf_and_deduplicates():
+    module = hefei_module()
+    html = """
+    <html><body>
+      <div data-id="tab-002001001">
+        <p><a href="/download.jspx?attachGuid=duplicate" title="招标文件下载">顶部重复链接</a></p>
+        <p><a href="/download.jspx?attachGuid=manual" title="招标文件操作手册.pdf">操作手册</a></p>
+        <p><a href="/download.jspx?attachGuid=docx" title="招标文件正文.docx">非 PDF</a></p>
+        <div class="detail-attachments">
+          <a href="/download.jspx?attachGuid=query-name&amp;fileName=项目招标文件.pdf">点击下载</a>
+          <a href="/download.jspx?attachGuid=duplicate" title="项目招标文件下载">底部附件</a>
+        </div>
+      </div>
+    </body></html>
+    """
+
+    detail = module.parse_hefei_detail(html, detail_url=f"{SITE}/")
+
+    assert [item.filename for item in detail.attachments] == [
+        "项目招标文件.pdf",
+        "项目招标文件下载.pdf",
+    ]
+    assert [item.attachment_id for item in detail.attachments] == [
+        "query-name",
+        "duplicate",
+    ]
+    assert all(item.url.startswith(f"{SITE}/") for item in detail.attachments)
+
+
+def test_detail_parser_keeps_tender_pdf_when_shared_attachment_row_has_manuals():
+    module = hefei_module()
+    html = """
+    <html><body>
+      <div data-id="tab-002001001">
+        <p>招标项目编号：2026BFLGZ51125</p>
+        <div class="attachments">
+          附件：
+          <a href="/download.jspx?attachGuid=manual-1" title="网上异议操作手册.pdf">网上异议操作手册.pdf</a>
+          <a href="/download.jspx?attachGuid=manual-2" title="网上投诉操作手册.pdf">网上投诉操作手册.pdf</a>
+          <a href="/download.jspx?attachGuid=tender-real" title="招标文件正文.pdf">招标文件正文.pdf</a>
+        </div>
+      </div>
+    </body></html>
+    """
+
+    detail = module.parse_hefei_detail(html, detail_url=f"{SITE}/notice/item.html")
+
+    assert [item.filename for item in detail.attachments] == ["招标文件正文.pdf"]
+    assert [item.attachment_id for item in detail.attachments] == ["tender-real"]
+
+
+@pytest.mark.asyncio
+async def test_extensionless_tender_link_is_accepted_only_when_download_is_pdf():
+    module = hefei_module()
+    attachment = module.parse_hefei_detail(
+        """
+        <div data-id="tab-002001001">
+          <a href="/download.jspx?attachGuid=no-suffix" title="招标文件下载">下载</a>
+        </div>
+        """,
+        detail_url=f"{SITE}/notice/item.html",
+    ).attachments[0]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"%PDF-1.4\nvalid tender")
+
+    adapter = module.HefeiAdapter(transport=httpx.MockTransport(handler), request_delay=0)
+    content = await adapter.download_pdf(attachment)
+
+    assert attachment.filename == "招标文件下载.pdf"
+    assert content.startswith(b"%PDF-")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status_code", "body", "expected"),
@@ -173,6 +256,74 @@ async def test_attachment_download_rejects_oversized_content_and_retries_timeout
     )
     with pytest.raises(module.HefeiCollectionError, match="大小"):
         await oversized.download_pdf(attachment)
+
+
+@pytest.mark.asyncio
+async def test_adapter_reports_local_server_connection_failure_separately():
+    module = hefei_module()
+    attempts = 0
+
+    def connection_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ConnectError("blocked", request=request)
+
+    adapter = module.HefeiAdapter(
+        transport=httpx.MockTransport(connection_handler),
+        request_delay=0,
+    )
+    with pytest.raises(module.HefeiCollectionError, match="本地服务器无法连接合肥交易中心"):
+        await adapter.list_notices(TARGET_DATE)
+    assert attempts == 3
+
+
+@pytest.mark.asyncio
+async def test_manual_amount_range_skips_outside_amount_before_archiving(tmp_path):
+    module = hefei_module()
+    models = import_module("app.models")
+    database_module = import_module("app.database")
+    storage_module = import_module("app.storage")
+
+    class FakeAdapter:
+        async def list_notices(self, target_date):
+            return [module.HefeiNotice.from_mapping(listing("low")), module.HefeiNotice.from_mapping(listing("high"))]
+
+        async def fetch_detail(self, notice):
+            amount = 5_000_000 if notice.external_id == "low" else 20_000_000
+            return module.HefeiDetail(
+                html_snapshot=f"<main>{notice.title}</main>",
+                text=notice.title,
+                project_number=notice.project_number,
+                tenderer=None,
+                location=None,
+                amount=amount,
+                deadline=None,
+                scope=None,
+                qualification_text="",
+                evaluation_criteria_text="",
+                attachments=[],
+            )
+
+        async def download_pdf(self, attachment):
+            raise AssertionError("No attachment should be downloaded")
+
+    database = database_module.Database(f"sqlite:///{tmp_path / 'amount-filter.db'}")
+    database.create_all()
+    storage = storage_module.LocalObjectStorage(tmp_path / "objects")
+    with database.session() as db:
+        db.add(models.Source(code="hefei", name="合肥", base_url=SITE, enabled=True))
+        db.commit()
+        result = await module.collect_hefei_notices(
+            db,
+            adapter=FakeAdapter(),
+            storage=storage,
+            target_date=TARGET_DATE,
+            min_amount=10_000_000,
+            max_amount=30_000_000,
+        )
+        assert result.amount_filtered == 1
+        assert result.new == 1
+        assert [item.external_id for item in db.scalars(select(models.Opportunity)).all()] == ["high"]
 
 
 @pytest.mark.asyncio
@@ -330,3 +481,74 @@ async def test_transient_pdf_download_failure_does_not_create_a_new_notice_versi
         assert second.updated == 0
         assert second.complete == 1
         assert db.scalar(select(func.count(models.OpportunityAttachment.id))) == 2
+
+
+@pytest.mark.asyncio
+async def test_daily_scan_archives_notices_runs_due_diligence_and_waits_for_review(tmp_path):
+    module = hefei_module()
+    models = import_module("app.models")
+    database_module = import_module("app.database")
+    scanning_module = import_module("app.scanning")
+    storage_module = import_module("app.storage")
+
+    class FakeAdapter:
+        async def list_notices(self, target_date):
+            assert target_date == TARGET_DATE
+            return [module.HefeiNotice.from_mapping(listing("daily"))]
+
+        async def fetch_detail(self, notice):
+            return module.parse_hefei_detail(
+                detail_html(include_second_tender=False),
+                detail_url=notice.source_url,
+            )
+
+        async def download_pdf(self, _attachment):
+            return b"%PDF-1.4\nvalid tender"
+
+    async def unused_fetcher(_url):
+        raise AssertionError("daily scan must use the Hefei adapter")
+
+    database = database_module.Database(f"sqlite:///{tmp_path / 'daily.db'}")
+    database.create_all()
+    storage = storage_module.LocalObjectStorage(tmp_path / "objects")
+    with database.session() as db:
+        source = models.Source(code="hefei", name="合肥", base_url=f"{SITE}/", enabled=True)
+        task = models.AgentTask(
+            agent_type="source_scan",
+            status="queued",
+            completed_steps=[],
+            next_step="fetch",
+            payload={"mode": "daily", "target_date": TARGET_DATE.isoformat()},
+            result={},
+        )
+        db.add_all([source, task])
+        db.commit()
+
+        result = await scanning_module.execute_source_scan(
+            db,
+            task,
+            fetcher=unused_fetcher,
+            hefei_adapter=FakeAdapter(),
+            storage=storage,
+        )
+
+        opportunity = db.scalar(
+            select(models.Opportunity).where(models.Opportunity.external_id == "daily")
+        )
+        child = db.scalar(
+            select(models.AgentTask).where(
+                models.AgentTask.agent_type == "opportunity_due_diligence"
+            )
+        )
+        assert opportunity.published_at.date() == TARGET_DATE
+        assert opportunity.crawl_date == TARGET_DATE
+        assert opportunity.collection_status == "complete"
+        assert opportunity.due_diligence_result["summary"]
+        assert opportunity.screening_review_status == "pending"
+        assert child.payload["opportunity_id"] == opportunity.id
+        assert child.status == "waiting_human"
+        assert child.next_step == "collector_review"
+        assert result.status == "waiting_human"
+        assert result.next_step == "collector_review"
+        assert result.result["child_task_ids"] == [child.id]
+        assert result.result["message"] == "合肥公告采集与尽调完成，等待内勤审阅"

@@ -24,4 +24,8 @@ frontend/vite.config.d.ts
 celerybeat-schedule*
 qa-artifacts/
 qa-screenshots/
+.local-runtime/
 .gstack/
+desktop/node_modules/
+desktop/staging/
+release/

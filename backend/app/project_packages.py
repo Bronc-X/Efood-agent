@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Any
@@ -114,22 +115,11 @@ def execute_project_package_parse(
     task.next_step = "assemble_context"
     task.result = result
     _complete_checkpoint(task, "assemble_context")
-    task.status = "waiting_human"
-    task.next_step = "human_review"
+    task.status = "running"
+    task.next_step = "analysis"
 
     parse_results = {item["id"]: item for item in result["files"]}
-    enriched_attachments = []
-    for attachment in attachments:
-        parsed = parse_results.get(str(attachment.get("id")), {})
-        enriched_attachments.append(
-            {
-                **attachment,
-                "parse_status": parsed.get("status", "failed"),
-                "parse_error": parsed.get("error"),
-                "document_type": parsed.get("document_type", "其他资料"),
-                "text_length": int(parsed.get("text_length") or 0),
-            }
-        )
+    enriched_attachments = _enrich_attachments(attachments, parse_results)
 
     metadata = dict(evidence.metadata_json or {})
     metadata["attachments"] = enriched_attachments
@@ -140,7 +130,7 @@ def execute_project_package_parse(
         "manual_review_file_count": result["manual_review_file_count"],
         "failed_file_count": result["failed_file_count"],
         "manifest_hash": result["manifest_hash"],
-        "status": "ready_for_review",
+        "status": "processing",
         "task_id": task.id,
     }
     evidence.metadata_json = metadata
@@ -173,15 +163,6 @@ def execute_project_package_analysis(
             data_classification=data_classification,
             tender_text=json.dumps(input_data, ensure_ascii=False, default=str),
             sent_fields=sent_fields,
-            local_fallback=lambda: json.dumps(
-                {
-                    "summary": "项目资料包已完成本地索引，等待人工核验。",
-                    "project_facts": [],
-                    "missing_items": [],
-                    "citations": [],
-                },
-                ensure_ascii=False,
-            ),
         )
         analysis = parse_project_package_analysis(execution.content)
     except (ModelGatewayError, ValueError) as raw_error:
@@ -232,6 +213,7 @@ def execute_project_package_analysis(
             "missing_items": [],
             "citations": [],
         }
+        _finalize_project_package_processing(task, evidence, metadata)
         evidence.metadata_json = metadata
         db.commit()
         return None
@@ -253,10 +235,87 @@ def execute_project_package_analysis(
     )
     task.result = {**task.result, "ai_analysis": analysis}
     metadata = dict(evidence.metadata_json or {})
-    metadata["ai_analysis"] = analysis
+    metadata["ai_analysis"] = {"status": "completed", **analysis}
+    _finalize_project_package_processing(task, evidence, metadata)
     evidence.metadata_json = metadata
     db.commit()
     return analysis
+
+
+def execute_enterprise_evidence_ingestion(
+    db: Session,
+    task: AgentTask,
+    evidence: EnterpriseEvidence,
+    *,
+    content_loader: Callable[[dict[str, Any]], bytes],
+) -> AgentTask:
+    """Index an already accepted enterprise upload without adding an approval gate."""
+
+    attachments = _attachments(evidence.metadata_json)
+    task.status = "running"
+    task.next_step = "inventory"
+    task.error = None
+    _complete_checkpoint(task, "inventory")
+
+    task.next_step = "parse"
+    result = read_project_folder(attachments, content_loader=content_loader)
+    _complete_checkpoint(task, "parse")
+
+    parse_results = {item["id"]: item for item in result["files"]}
+    metadata = dict(evidence.metadata_json or {})
+    metadata["attachments"] = _enrich_attachments(attachments, parse_results)
+    metadata["ingestion"] = {
+        "status": "ready" if not result["manual_review_file_count"] else "ready_with_warnings",
+        "file_count": result["file_count"],
+        "indexed_file_count": result["indexed_file_count"],
+        "unreadable_file_count": result["manual_review_file_count"],
+        "failed_file_count": result["failed_file_count"],
+        "task_id": task.id,
+    }
+    evidence.metadata_json = metadata
+    task.result = result
+    task.status = "completed"
+    task.next_step = None
+    _complete_checkpoint(task, "index")
+    db.commit()
+    return task
+
+
+def _finalize_project_package_processing(
+    task: AgentTask,
+    evidence: EnterpriseEvidence,
+    metadata: dict[str, Any],
+) -> None:
+    result = dict(task.result or {})
+    metadata["ingestion"] = {
+        **dict(metadata.get("ingestion") or {}),
+        "status": "ready" if not result.get("manual_review_file_count") else "ready_with_warnings",
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    task.status = "completed"
+    task.next_step = None
+    _complete_checkpoint(task, "analysis")
+
+
+def _enrich_attachments(
+    attachments: Sequence[dict[str, Any]],
+    parse_results: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for attachment in attachments:
+        parsed = parse_results.get(str(attachment.get("id")), {})
+        parse_status = parsed.get("status", "failed")
+        enriched.append(
+            {
+                **attachment,
+                "parse_status": parse_status,
+                "parse_error": parsed.get("error"),
+                "document_type": parsed.get("document_type", "其他资料"),
+                "text_length": int(parsed.get("text_length") or 0),
+                "reference_status": "indexed" if parse_status == "indexed" else "uploaded",
+            }
+        )
+    return enriched
 
 
 def _read_attachment(

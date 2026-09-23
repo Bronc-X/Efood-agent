@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>首次设置 · 中徽招标智能体</title>
+  <link rel="stylesheet" href="setup.css" />
+</head>
+<body>
+  <main>
+    <p class="eyebrow">ZHONGHUI BID AGENT</p>
+    <h1>设置管理员密码</h1>
+    <p>本机数据保存在当前 Windows 用户目录。请设置至少 12 位密码，用于登录系统管理员账号 <strong>admin</strong>。</p>
+    <form id="setup-form">
+      <label>管理员密码<input id="password" type="password" minlength="12" autocomplete="new-password" required /></label>
+      <label>再次输入<input id="confirm-password" type="password" minlength="12" autocomplete="new-password" required /></label>
+      <button id="submit" type="submit">完成设置并启动</button>
+    </form>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="setup.js"></script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+{
+  "name": "zhonghui-bid-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win portable zip"
+  },
+  "devDependencies": {
+    "electron": "^43.4.1",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "cn.zhonghui.bidagent",
+    "productName": "中徽招标智能体",
+    "asar": true,
+    "compression": "maximum",
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "main.cjs",
+      "setup-preload.cjs",
+      "setup.html",
+      "setup.css",
+      "setup.js",
+      "package.json"
+    ],
+    "extraFiles": [
+      {
+        "from": "启动说明.txt",
+        "to": "启动说明.txt"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "staging/local-python",
+        "to": "local-python"
+      },
+      {
+        "from": "staging/Efood-agent/backend",
+        "to": "Efood-agent/backend"
+      },
+      {
+        "from": "staging/frontend",
+        "to": "frontend"
+      }
+    ],
+    "win": {
+      "target": ["portable", "zip"],
+      "artifactName": "Zhonghui-Bid-Agent-${version}-win-${arch}.${ext}"
+    }
+  }
+}

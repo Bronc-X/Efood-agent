@@ -13,7 +13,7 @@ async function loadTable() {
 }
 
 
-test("opportunity table exposes amount deadline qualification and decision without cards", async () => {
+test("opportunity table exposes amount deadline and qualification without canceled judgments", async () => {
   const { OpportunityTable } = (await loadTable())!;
   render(
     <OpportunityTable
@@ -31,7 +31,6 @@ test("opportunity table exposes amount deadline qualification and decision witho
           status: "ready_for_decision",
           notice_version: 1,
           qualification: { overall: "met", items: [] },
-          financial: { recommendation: "recommend", status: "complete" },
           review_issues: [],
           current_version: null,
           final_approval: null,
@@ -46,7 +45,8 @@ test("opportunity table exposes amount deadline qualification and decision witho
   expect(screen.getByText("合肥市道路绿化提升工程")).toBeVisible();
   expect(screen.getByText("2,860 万元")).toBeVisible();
   expect(screen.getByText("资质满足")).toBeVisible();
-  expect(screen.getByText("建议投标")).toBeVisible();
+  expect(screen.queryByRole("columnheader", { name: "相关性" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("columnheader", { name: "财务判断" })).not.toBeInTheDocument();
 });
 
 
@@ -75,7 +75,6 @@ test("opportunity table renders missing collection fields as pending parsing", a
         status: "needs_data",
         notice_version: 1,
         qualification: { overall: "insufficient_data", items: [] },
-        financial: { recommendation: "needs_data", status: "insufficient_data" },
         review_issues: [],
         current_version: null,
         final_approval: null,
@@ -88,5 +87,5 @@ test("opportunity table renders missing collection fields as pending parsing", a
 
   expect(screen.getAllByText("待解析")).toHaveLength(2);
   expect(screen.getByText("详情失败")).toBeVisible();
-  expect(screen.getByText("不确定")).toBeVisible();
+  expect(screen.getByText("资料不足")).toBeVisible();
 });

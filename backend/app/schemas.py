@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -21,8 +21,40 @@ class ScreeningReviewRequest(BaseModel):
     reason: str = ""
 
 
+class ScreeningDetailsRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    region: str = Field(min_length=1, max_length=120)
+    amount: float | None = Field(default=None, ge=0)
+    deadline: datetime | None = None
+
+    @field_validator("title", "region")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("不能为空")
+        return cleaned
+
+
 class AgentRunRequest(BaseModel):
     target_date: date | None = None
+    min_amount: float | None = Field(default=None, ge=0)
+    max_amount: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_amount_range(self):
+        if self.min_amount is not None and self.max_amount is not None and self.min_amount > self.max_amount:
+            raise ValueError("最低金额不能高于最高金额")
+        return self
+
+
+class SourceCollectionRequest(AgentRunRequest):
+    source_url: str = Field(min_length=8, max_length=2048)
+
+
+class SourceSettingsRequest(BaseModel):
+    enabled: bool
+    crawl_interval_minutes: Literal[30, 60, 120, 1440]
 
 
 class FinalDecisionRequest(DecisionRequest):
@@ -31,6 +63,15 @@ class FinalDecisionRequest(DecisionRequest):
 
 class DraftRequest(BaseModel):
     notes: str = ""
+
+
+class ReviewRequest(BaseModel):
+    roles: list[Literal["site_technical_lead", "evaluation_expert"]] = Field(
+        default_factory=lambda: ["site_technical_lead", "evaluation_expert"],
+        min_length=1,
+        max_length=2,
+    )
+    rules: str = Field(default="", max_length=12000)
 
 
 class RevisionRequest(BaseModel):
@@ -56,28 +97,10 @@ class ResultRequest(BaseModel):
     payment_days: int | None = None
 
 
-class FinancialAssessmentRequest(BaseModel):
-    contract_revenue: float = Field(gt=0)
-    tax: float = Field(ge=0)
-    direct_cost: float = Field(ge=0)
-    management_cost: float = Field(ge=0)
-    bond_and_financing_cost: float = Field(ge=0)
-    risk_reserve: float = Field(ge=0)
-    bid_cost: float = Field(gt=0)
-    probabilities: dict[str, float]
-    minimum_margin: float = Field(ge=0, le=1)
-
-    @field_validator("probabilities")
-    @classmethod
-    def validate_probabilities(cls, value: dict[str, float]) -> dict[str, float]:
-        required = {"low", "base", "high"}
-        if set(value) != required:
-            raise ValueError("必须提供 low、base、high 三种中标概率")
-        if any(probability < 0 or probability > 1 for probability in value.values()):
-            raise ValueError("中标概率必须在 0 到 1 之间")
-        if not value["low"] <= value["base"] <= value["high"]:
-            raise ValueError("中标概率必须满足 low <= base <= high")
-        return value
+class ManualDeliveryRequest(BaseModel):
+    delivery_channel: Literal["email"] = "email"
+    email_delivered: bool
+    bid_submitted: bool | None = None
 
 
 class EnterpriseEvidenceRequest(BaseModel):

@@ -8,7 +8,7 @@ from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -17,7 +17,9 @@ from bs4 import BeautifulSoup, Tag
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents import amount_matches
 from app.models import ApprovalRecord, Opportunity, OpportunityAttachment, Source
+from app.native_http import request_public_url
 from app.services import audit
 from app.storage import ObjectStorage
 
@@ -26,7 +28,34 @@ HEFEI_BASE_URL = "https://ggzy.hefei.gov.cn"
 HEFEI_SITE_GUID = "7eb5f7f1-9041-43ad-8e13-8fcb82ea831a"
 HEFEI_CATEGORY = "002001001"
 HEFEI_API_PATH = "/EpointWebBuilderService/hfggzyGetGgInfo.action"
+HEFEI_LIST_URL = f"{HEFEI_BASE_URL}/jyxx/002001/engineer2.html"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+ATTACHMENT_NAME_QUERY_KEYS = {
+    "attachname",
+    "downloadname",
+    "filename",
+    "filetitle",
+    "name",
+    "realname",
+    "title",
+}
+ATTACHMENT_ID_QUERY_KEYS = (
+    "attachguid",
+    "attachmentid",
+    "fileid",
+    "id",
+)
+NON_TENDER_ATTACHMENT_MARKERS = (
+    "操作手册",
+    "办事指南",
+    "使用指南",
+    "下载说明",
+    "浏览器",
+    "驱动",
+    "投标工具",
+    "制作工具",
+)
+WEB_ENDPOINT_SUFFIXES = {".action", ".aspx", ".do", ".html", ".jsp", ".jspx"}
 
 
 class HefeiCollectionError(RuntimeError):
@@ -95,6 +124,7 @@ class HefeiDetail:
     deadline: datetime | None
     scope: str | None
     qualification_text: str
+    evaluation_criteria_text: str
     attachments: list[HefeiAttachment]
 
 
@@ -107,6 +137,7 @@ class CollectionSummary:
     complete: int = 0
     missing_attachments: int = 0
     failed: int = 0
+    amount_filtered: int = 0
     analysis_opportunity_ids: list[int] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
 
@@ -119,6 +150,7 @@ class CollectionSummary:
             "complete": self.complete,
             "missing_attachments": self.missing_attachments,
             "failed": self.failed,
+            "amount_filtered": self.amount_filtered,
             "analysis_opportunity_ids": self.analysis_opportunity_ids,
             "items": self.items,
         }
@@ -214,24 +246,39 @@ class HefeiAdapter:
 
     async def _request(
         self, url: str, *, params: dict[str, str] | None = None
-    ) -> httpx.Response:
+    ):
         _require_hefei_url(url)
         for attempt in range(3):
             if self._request_count and self.request_delay:
                 await asyncio.sleep(self.request_delay)
             self._request_count += 1
             try:
-                async with httpx.AsyncClient(
-                    transport=self.transport,
+                response = await request_public_url(
+                    url,
+                    params=params,
                     timeout=self.timeout,
                     follow_redirects=False,
                     headers={"User-Agent": "ZhonghuiBidCollector/1.0"},
-                ) as client:
-                    response = await client.get(url, params=params)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    transport=self.transport,
+                    allowed_hosts={"ggzy.hefei.gov.cn"},
+                    max_bytes=self.max_pdf_bytes,
+                )
+            except httpx.TimeoutException as exc:
                 if attempt < 2:
                     continue
                 raise HefeiCollectionError("请求超时，重试两次后仍失败") from exc
+            except httpx.ConnectError as exc:
+                if attempt < 2:
+                    continue
+                raise HefeiCollectionError(
+                    "本地服务器无法连接合肥交易中心，请检查服务器外网访问或防火墙设置"
+                ) from exc
+            except httpx.TransportError as exc:
+                if attempt < 2:
+                    continue
+                raise HefeiCollectionError(
+                    "访问合肥交易中心时网络传输失败，重试两次后仍失败"
+                ) from exc
             if response.status_code in {403, 429}:
                 raise HefeiManualAttention(
                     f"站点返回 {response.status_code}，已停止该项并转人工处理"
@@ -256,18 +303,27 @@ def parse_hefei_detail(html: str, *, detail_url: str) -> HefeiDetail:
     snapshot = str(container)
     text = "\n".join(container.stripped_strings)
     attachments: list[HefeiAttachment] = []
-    for link in container.find_all("a", href=True):
-        filename = str(link.get("title") or link.get_text(" ", strip=True)).strip()
-        if "招标文件" not in filename or Path(filename).suffix.lower() != ".pdf":
-            continue
-        url = urljoin(detail_url, str(link["href"]))
+    seen_identifiers: set[str] = set()
+    seen_urls: set[str] = set()
+    # The site normally renders tender downloads at the bottom of the detail
+    # pane. Traverse backwards so a repeated link keeps the bottom attachment.
+    for link in reversed(container.find_all("a", href=True)):
+        url = urljoin(detail_url, str(link["href"]).strip())
         try:
             _require_hefei_url(url)
         except HefeiCollectionError:
             continue
-        query = parse_qs(urlparse(url).query)
-        identifier = str((query.get("attachGuid") or [Path(urlparse(url).path).stem])[0])
+        labels = _attachment_labels(link, url)
+        if not _is_tender_pdf_candidate(link, container, labels, url):
+            continue
+        filename = _attachment_filename(labels)
+        identifier = _attachment_identifier(url)
+        if identifier in seen_identifiers or url in seen_urls:
+            continue
+        seen_identifiers.add(identifier)
+        seen_urls.add(url)
         attachments.append(HefeiAttachment(filename, url, identifier))
+    attachments.reverse()
 
     return HefeiDetail(
         html_snapshot=snapshot,
@@ -279,6 +335,7 @@ def parse_hefei_detail(html: str, *, detail_url: str) -> HefeiDetail:
         deadline=_extract_deadline(text),
         scope=_extract_value(text, r"招标范围[：:]\s*([^\n]+)"),
         qualification_text=_qualification_section(text),
+        evaluation_criteria_text=_evaluation_criteria_section(text),
         attachments=attachments,
     )
 
@@ -289,22 +346,37 @@ async def collect_hefei_notices(
     adapter: HefeiAdapter,
     storage: ObjectStorage,
     target_date: date,
+    source_code: str = "hefei",
+    min_amount: float | None = None,
+    max_amount: float | None = None,
 ) -> CollectionSummary:
     notices = await adapter.list_notices(target_date)
     summary = CollectionSummary(target_date=target_date, total=len(notices))
-    source = db.get(Source, "hefei")
+    source = db.get(Source, source_code)
 
     for notice in notices:
+        prefetched_detail = None
+        if min_amount is not None or max_amount is not None:
+            try:
+                prefetched_detail = await adapter.fetch_detail(notice)
+            except Exception:
+                # The normal path below records detail failures for human recovery.
+                pass
+            if prefetched_detail is not None and not amount_matches(
+                prefetched_detail.amount, min_amount, max_amount
+            ):
+                summary.amount_filtered += 1
+                continue
         item = db.scalar(
             select(Opportunity).where(
-                Opportunity.source_code == "hefei",
+                Opportunity.source_code == source_code,
                 Opportunity.external_id == notice.external_id,
             )
         )
         is_new = item is None
         if item is None:
             item = Opportunity(
-                source_code="hefei",
+                source_code=source_code,
                 external_id=notice.external_id,
                 title=notice.title,
                 region=notice.region,
@@ -319,11 +391,6 @@ async def collect_hefei_notices(
                 due_diligence_status="pending",
                 relevance_verdict="uncertain",
                 screening_review_status="pending",
-                financial_assessment={
-                    "status": "insufficient_data",
-                    "recommendation": "needs_data",
-                    "missing_fields": ["amount", "deadline"],
-                },
             )
             db.add(item)
             db.flush()
@@ -338,7 +405,7 @@ async def collect_hefei_notices(
 
         failures: list[dict[str, str]] = []
         try:
-            detail = await adapter.fetch_detail(notice)
+            detail = prefetched_detail or await adapter.fetch_detail(notice)
         except Exception as exc:
             item.collection_status = "detail_failed"
             failures.append({"stage": "detail", "reason": _error_text(exc)})
@@ -477,6 +544,7 @@ async def collect_hefei_notices(
             "location": detail.location,
             "scope": detail.scope,
             "qualification_text": detail.qualification_text,
+            "evaluation_criteria_text": detail.evaluation_criteria_text,
             "attachment_manifest": _collection_manifest(
                 detail.attachments,
                 downloaded_by_identifier=downloaded_by_identifier,
@@ -510,6 +578,93 @@ def _require_hefei_url(url: str) -> None:
         raise HefeiCollectionError("合肥采集仅允许访问公开同源 HTTPS 地址")
 
 
+def normalize_hefei_source_url(url: str) -> str:
+    value = url.strip()
+    parsed = urlparse(value)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or hostname != "ggzy.hefei.gov.cn":
+        raise HefeiCollectionError("合肥采集仅允许访问公开同源 HTTPS 地址")
+    if parsed.path in {"", "/"}:
+        return HEFEI_LIST_URL
+    if not parsed.path.startswith("/jyxx/002001/"):
+        raise HefeiCollectionError("该地址不在合肥工程建设招标信息栏目内")
+    return urlunparse(
+        (parsed.scheme, hostname, parsed.path, "", parsed.query, "")
+    )
+
+
+def _attachment_labels(link: Tag, url: str) -> list[str]:
+    values: list[str] = []
+    for attribute in ("title", "download", "data-filename", "data-name", "aria-label"):
+        value = str(link.get(attribute) or "").strip()
+        if value:
+            values.append(unquote(value))
+    link_text = link.get_text(" ", strip=True)
+    if link_text:
+        values.append(unquote(link_text))
+
+    parsed = urlparse(url)
+    for key, items in parse_qs(parsed.query).items():
+        if key.lower() not in ATTACHMENT_NAME_QUERY_KEYS:
+            continue
+        values.extend(unquote(str(item)).strip() for item in items if str(item).strip())
+    path_name = unquote(Path(parsed.path).name)
+    if Path(path_name).suffix.lower() == ".pdf":
+        values.append(path_name)
+    return list(dict.fromkeys(values))
+
+
+def _is_tender_pdf_candidate(
+    link: Tag,
+    container: Tag,
+    labels: list[str],
+    url: str,
+) -> bool:
+    local_context = ""
+    if isinstance(link.parent, Tag) and link.parent is not container:
+        parent_text = link.parent.get_text(" ", strip=True)
+        if len(parent_text) <= 240:
+            local_context = parent_text
+    attachment_identity = " ".join([*labels, unquote(url)])
+    searchable = " ".join([attachment_identity, local_context])
+    if "招标文件" not in searchable:
+        return False
+    if any(marker in attachment_identity for marker in NON_TENDER_ATTACHMENT_MARKERS):
+        return False
+
+    explicit_suffixes = {
+        Path(value.strip().strip('"\'')).suffix.lower()
+        for value in labels
+        if Path(value.strip().strip('"\'')).suffix
+    }
+    file_suffixes = explicit_suffixes - WEB_ENDPOINT_SUFFIXES
+    return not file_suffixes or ".pdf" in file_suffixes
+
+
+def _attachment_filename(labels: list[str]) -> str:
+    selected = next(
+        (value for value in labels if Path(value.strip().strip('"\'')).suffix.lower() == ".pdf"),
+        next((value for value in labels if "招标文件" in value), "招标文件"),
+    )
+    filename = Path(selected.strip().strip('"\'').replace("\\", "/")).name.strip()
+    if Path(filename).suffix.lower() != ".pdf":
+        filename = f"{filename.rstrip('.')}.pdf"
+    return filename
+
+
+def _attachment_identifier(url: str) -> str:
+    parsed = urlparse(url)
+    query = {key.lower(): values for key, values in parse_qs(parsed.query).items()}
+    for key in ATTACHMENT_ID_QUERY_KEYS:
+        value = str((query.get(key) or [""])[0]).strip()
+        if value:
+            return value
+    path_stem = Path(unquote(parsed.path)).stem.strip()
+    if path_stem and Path(unquote(parsed.path)).suffix.lower() not in WEB_ENDPOINT_SUFFIXES:
+        return path_stem
+    return sha256(url.encode("utf-8")).hexdigest()[:24]
+
+
 def _extract_value(text: str, pattern: str) -> str | None:
     match = re.search(pattern, text)
     return match.group(1).strip() if match else None
@@ -540,6 +695,15 @@ def _extract_deadline(text: str) -> datetime | None:
 
 def _qualification_section(text: str) -> str:
     match = re.search(r"(?:3[.、]\s*)?投标人资格要求\s*(.*?)(?=\n?4[.、]\s*招标文件|$)", text, re.S)
+    return match.group(1).strip() if match else ""
+
+
+def _evaluation_criteria_section(text: str) -> str:
+    match = re.search(
+        r"(?:详细评审标准|商务文件详细评审(?:标准)?|商务标详细评审(?:标准)?|评标办法|评分标准|评审因素)[：:]?\s*(.*?)(?=\n(?:合同条款|联系方式|发布媒介|其他事项)[：:]?|$)",
+        text,
+        re.S,
+    )
     return match.group(1).strip() if match else ""
 
 

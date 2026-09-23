@@ -1,13 +1,10 @@
 import { FormEvent, useState } from "react";
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
-import type { FinancialAssessment } from "../types";
 
 export function ActionDialog({
   actionKey,
   versionId,
   initialContent = "",
-  amount = 0,
-  current,
   initialRequirements = [],
   onClose,
   onSubmit,
@@ -16,8 +13,6 @@ export function ActionDialog({
   actionKey: string;
   versionId: string | null;
   initialContent?: string;
-  amount?: number;
-  current?: FinancialAssessment;
   initialRequirements?: string[];
   onClose: () => void;
   onSubmit: (payload: Record<string, unknown>) => void;
@@ -31,7 +26,6 @@ export function ActionDialog({
   const [actualCost, setActualCost] = useState("");
   const [actualRevenue, setActualRevenue] = useState("");
   const [paymentDays, setPaymentDays] = useState("");
-  const [financial, setFinancial] = useState(() => buildFinancialForm(amount, current));
   const meta = dialogMeta(actionKey);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -53,24 +47,6 @@ export function ActionDialog({
       onSubmit({ notes: reason });
       return;
     }
-    if (actionKey === "financial") {
-      onSubmit({
-        contract_revenue: toYuan(financial.contractRevenue),
-        tax: toYuan(financial.tax),
-        direct_cost: toYuan(financial.directCost),
-        management_cost: toYuan(financial.managementCost),
-        bond_and_financing_cost: toYuan(financial.financingCost),
-        risk_reserve: toYuan(financial.riskReserve),
-        bid_cost: toYuan(financial.bidCost),
-        probabilities: {
-          low: Number(financial.lowProbability) / 100,
-          base: Number(financial.baseProbability) / 100,
-          high: Number(financial.highProbability) / 100,
-        },
-        minimum_margin: Number(financial.minimumMargin) / 100,
-      });
-      return;
-    }
     if (actionKey === "qualification") {
       onSubmit({
         requirements: requirements
@@ -82,10 +58,6 @@ export function ActionDialog({
       return;
     }
     onSubmit({ approve, reason, ...(actionKey === "final" ? { version_id: versionId } : {}) });
-  }
-
-  function updateFinancial(field: keyof FinancialForm, value: string) {
-    setFinancial((currentValue) => ({ ...currentValue, [field]: value }));
   }
 
   return (
@@ -101,21 +73,6 @@ export function ActionDialog({
           </button>
         </header>
         <form onSubmit={handleSubmit}>
-          {actionKey === "financial" ? (
-            <div className="financial-form-grid">
-              <MoneyField label="合同收入（万元）" field="contractRevenue" value={financial.contractRevenue} update={updateFinancial} />
-              <MoneyField label="税费（万元）" field="tax" value={financial.tax} update={updateFinancial} />
-              <MoneyField label="直接成本（万元）" field="directCost" value={financial.directCost} update={updateFinancial} />
-              <MoneyField label="管理成本（万元）" field="managementCost" value={financial.managementCost} update={updateFinancial} />
-              <MoneyField label="保证金及融资成本（万元）" field="financingCost" value={financial.financingCost} update={updateFinancial} />
-              <MoneyField label="风险准备（万元）" field="riskReserve" value={financial.riskReserve} update={updateFinancial} />
-              <MoneyField label="投标成本（万元）" field="bidCost" value={financial.bidCost} update={updateFinancial} min="0.01" />
-              <PercentField label="最低毛利率（%）" field="minimumMargin" value={financial.minimumMargin} update={updateFinancial} />
-              <PercentField label="低情景中标概率（%）" field="lowProbability" value={financial.lowProbability} update={updateFinancial} />
-              <PercentField label="基准情景中标概率（%）" field="baseProbability" value={financial.baseProbability} update={updateFinancial} />
-              <PercentField label="高情景中标概率（%）" field="highProbability" value={financial.highProbability} update={updateFinancial} />
-            </div>
-          ) : null}
           {(actionKey === "decision" || actionKey === "final") ? (
             <fieldset className="decision-options">
               <legend>审批结论</legend>
@@ -151,7 +108,7 @@ export function ActionDialog({
             </label>
           ) : null}
 
-          {!["result", "confirm", "materials", "review", "upload", "financial", "qualification"].includes(actionKey) ? (
+          {!["result", "confirm", "materials", "review", "upload", "qualification"].includes(actionKey) ? (
             <label className="field-label" htmlFor="decision-reason">
               {actionKey === "draft" ? "编制说明" : actionKey === "revise" ? "修改说明" : "审批意见"}
               <textarea id="decision-reason" value={reason} onChange={(event) => setReason(event.target.value)} required rows={3} />
@@ -181,54 +138,8 @@ function dialogMeta(actionKey: string) {
     materials: { kicker: "GATE 2", title: "确认材料与目录", submit: "确认进入编制" },
     review: { kicker: "AI REVIEW", title: "执行文件审查", submit: "开始审查" },
     upload: { kicker: "MANUAL", title: "确认已人工上传", submit: "登记为已提交" },
-    financial: { kicker: "ROI MODEL", title: "财务情景参数", submit: "重新计算" },
     qualification: { kicker: "EVIDENCE MATCH", title: "重新核验资格", submit: "重新核验" },
   }[actionKey] ?? { kicker: "ACTION", title: "确认操作", submit: "确认" };
-}
-
-interface FinancialForm {
-  contractRevenue: string;
-  tax: string;
-  directCost: string;
-  managementCost: string;
-  financingCost: string;
-  riskReserve: string;
-  bidCost: string;
-  minimumMargin: string;
-  lowProbability: string;
-  baseProbability: string;
-  highProbability: string;
-}
-
-function buildFinancialForm(amount: number, current?: FinancialAssessment): FinancialForm {
-  const inputs = current?.inputs ?? {};
-  const money = (key: string, fallback = "") => inputs[key] === undefined ? fallback : String(inputs[key] / 10_000);
-  const percent = (key: string, fallback: string) => inputs[key] === undefined ? fallback : String(inputs[key] * 100);
-  return {
-    contractRevenue: money("contract_revenue", amount ? String(amount / 10_000) : ""),
-    tax: money("tax"),
-    directCost: money("direct_cost"),
-    managementCost: money("management_cost"),
-    financingCost: money("bond_and_financing_cost"),
-    riskReserve: money("risk_reserve"),
-    bidCost: money("bid_cost"),
-    minimumMargin: percent("minimum_margin", "18"),
-    lowProbability: percent("low_probability", "10"),
-    baseProbability: percent("base_probability", "20"),
-    highProbability: percent("high_probability", "30"),
-  };
-}
-
-function MoneyField({ label, field, value, update, min = "0" }: { label: string; field: keyof FinancialForm; value: string; update: (field: keyof FinancialForm, value: string) => void; min?: string }) {
-  return <label className="field-label">{label}<input aria-label={label} type="number" min={min} step="0.01" value={value} onChange={(event) => update(field, event.target.value)} required /></label>;
-}
-
-function PercentField({ label, field, value, update }: { label: string; field: keyof FinancialForm; value: string; update: (field: keyof FinancialForm, value: string) => void }) {
-  return <label className="field-label">{label}<input aria-label={label} type="number" min="0" max="100" step="0.1" value={value} onChange={(event) => update(field, event.target.value)} required /></label>;
-}
-
-function toYuan(value: string) {
-  return Number(value) * 10_000;
 }
 
 function optionalYuan(value: string) {
