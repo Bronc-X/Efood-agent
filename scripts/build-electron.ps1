@@ -106,4 +106,19 @@ try {
     Pop-Location
 }
 
-Get-ChildItem -LiteralPath (Join-Path $projectRoot 'release') -Filter '*.exe' -File | Select-Object FullName, Length
+$desktopVersion = (Get-Content -LiteralPath (Join-Path $projectRoot 'desktop\package.json') -Raw | ConvertFrom-Json).version
+$zipPath = Join-Path $projectRoot "release\Zhonghui-Bid-Agent-$desktopVersion-win-x64.zip"
+if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw 'Windows ZIP package is missing' }
+$zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $names = @{}
+    foreach ($entry in $zip.Entries) { $names[$entry.FullName] = $true }
+    foreach ($required in @('中徽招标智能体.exe', '启动说明.txt', 'resources/local-python/python.exe', 'resources/frontend/index.html')) {
+        if (-not $names.ContainsKey($required)) { throw "Windows ZIP package is incomplete: $required" }
+    }
+    Write-Host "Windows ZIP contents passed ($($zip.Entries.Count) entries)"
+} finally { $zip.Dispose() }
+
+Get-ChildItem -LiteralPath (Join-Path $projectRoot 'release') -File |
+    Where-Object { $_.Extension -in @('.exe', '.zip') } |
+    Select-Object FullName, Length

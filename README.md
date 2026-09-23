@@ -137,7 +137,9 @@ scripts/build-electron.ps1   Windows 便携版构建脚本
 
 ## Windows 便携版
 
-运行 `release/Zhonghui-Bid-Agent-0.1.0-win-x64.exe`，首次设置管理员密码（至少 12 位），随后以 `admin` 登录。无需另装 Python、Node、Docker 或数据库。应用会在本机回环地址启动后端，数据库和上传文件保存在当前 Windows 用户的应用数据目录；退出应用会停止后端与每日调度器。首次下载的未签名 EXE 可能触发 Windows 安全提示，正式分发前应由企业签名。
+优先使用 `release/Zhonghui-Bid-Agent-0.1.0-win-x64.zip`：右键“全部解压缩”，打开解压后的文件夹，双击 `中徽招标智能体.exe`。文件夹里的 DLL 和 `resources` 必须与 EXE 一起保留；文件夹内也有 `启动说明.txt`。
+
+也可直接双击 `release/Zhonghui-Bid-Agent-0.1.0-win-x64.exe`。这是自解包便携程序，不是 ZIP，首次运行时可能需要几十秒才出现窗口。首次设置管理员密码（至少 12 位），随后以 `admin` 登录。无需另装 Python、Node、Docker 或数据库。应用会在本机回环地址启动后端，数据库和上传文件保存在当前 Windows 用户的应用数据目录；退出应用会停止后端与每日调度器。首次下载的未签名 EXE 可能触发 Windows 安全提示，正式分发前应由企业签名。
 
 手动抓取时，在“机会中心”或“Agent 运行”填写最低、最高招标金额并启动；后台每日自动采集不继承某次手动筛选条件。金额为空的公告保留待人工核实。
 
@@ -151,7 +153,7 @@ scripts/build-electron.ps1   Windows 便携版构建脚本
 powershell -ExecutionPolicy Bypass -File scripts/build-electron.ps1 -RuntimeZip 'C:\path\to\Zhonghui-AI-Bid-Agent-20260923.zip'
 ```
 
-构建脚本只从该 ZIP 提取 `local-python`，应用源码始终取当前仓库融合后的版本。EXE 生成在 `release/`，该目录与提取出的运行时均不纳入 Git。
+构建脚本只从该 ZIP 提取 `local-python`，应用源码始终取当前仓库融合后的版本。便携 EXE 和可解压 ZIP 生成在 `release/`，该目录与提取出的运行时均不纳入 Git。
 
 ## Docker 部署
 

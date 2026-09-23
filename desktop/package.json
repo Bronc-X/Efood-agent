@@ -5,7 +5,7 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "dist:win": "electron-builder --win portable"
+    "dist:win": "electron-builder --win portable zip"
   },
   "devDependencies": {
     "electron": "^43.4.1",
@@ -27,6 +27,12 @@
       "setup.js",
       "package.json"
     ],
+    "extraFiles": [
+      {
+        "from": "启动说明.txt",
+        "to": "启动说明.txt"
+      }
+    ],
     "extraResources": [
       {
         "from": "staging/local-python",
@@ -42,7 +48,7 @@
       }
     ],
     "win": {
-      "target": "portable",
+      "target": ["portable", "zip"],
       "artifactName": "Zhonghui-Bid-Agent-${version}-win-${arch}.${ext}"
     }
   }
