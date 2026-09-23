@@ -406,12 +406,6 @@ def execute_opportunity_due_diligence(
             input_data=notice_input,
             sent_fields=[key for key, value in notice_input.items() if value],
             parser=parse_notice_analysis,
-            local_output={
-                "summary": result["summary"],
-                "qualification_requirements": result["mandatory_qualifications"],
-                "risk_factors": result["risks"],
-                "citations": [citation["quote"] for citation in result["citations"]],
-            },
             data_classification=data_classification,
             failures=model_failures,
         )
@@ -442,7 +436,6 @@ def execute_opportunity_due_diligence(
                 input_data=qualification_input,
                 sent_fields=["matching_scopes"],
                 parser=parse_qualification_analysis,
-                local_output={"matches": []},
                 data_classification=data_classification,
                 failures=model_failures,
             )
@@ -833,7 +826,6 @@ def _run_model_analysis(
     input_data: dict[str, Any],
     sent_fields: list[str],
     parser,
-    local_output: dict[str, Any],
     data_classification: str,
     failures: list[str],
 ) -> dict[str, Any] | None:
@@ -845,7 +837,6 @@ def _run_model_analysis(
             data_classification=data_classification,
             tender_text=json.dumps(input_data, ensure_ascii=False, default=str),
             sent_fields=sent_fields,
-            local_fallback=lambda: json.dumps(local_output, ensure_ascii=False),
         )
         output = parser(execution.content)
     except (ModelGatewayError, ValueError) as raw_error:

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.agents import ModelGateway, ModelRouter, fetch_public_html
 from app.database import Database
-from app.models import AgentTask
+from app.models import AgentTask, Source
 from app.scanning import execute_scheduled_due_diligence, execute_source_scan
 from app.storage import build_object_storage
 
@@ -26,7 +26,11 @@ def _task_started_today(
     agent_type: str,
     target_date: str,
     local_day,
+    source_code: str | None = None,
 ) -> bool:
+    scheduled_mode = (
+        "daily_collect" if agent_type == "source_scan" else "daily_due_diligence"
+    )
     tasks = db.scalars(
         select(AgentTask)
         .where(AgentTask.agent_type == agent_type)
@@ -39,7 +43,12 @@ def _task_started_today(
             created_at = created_at.replace(tzinfo=timezone.utc)
         if created_at.astimezone(SHANGHAI).date() != local_day:
             continue
-        if str((task.payload or {}).get("target_date") or "") == target_date:
+        payload = task.payload or {}
+        if (
+            str(payload.get("target_date") or "") == target_date
+            and payload.get("mode") == scheduled_mode
+            and (source_code is None or source_code in payload.get("source_codes", []))
+        ):
             return True
     return False
 
@@ -55,7 +64,7 @@ def _model_gateway() -> ModelGateway:
     )
 
 
-async def _run_collection(database: Database, target_date: str) -> None:
+async def _run_collection(database: Database, target_date: str, source_codes: list[str]) -> None:
     from app.anhui_group import AnhuiGroupAdapter
     from app.hefei import HefeiAdapter
     from app.regional_sources import REGIONAL_SOURCE_CONFIGS, RegionalPortalAdapter
@@ -66,7 +75,7 @@ async def _run_collection(database: Database, target_date: str) -> None:
             status="queued",
             completed_steps=[],
             next_step="collect:hefei",
-            payload={"mode": "daily_collect", "target_date": target_date},
+            payload={"mode": "daily_collect", "target_date": target_date, "source_codes": source_codes},
             result={},
         )
         db.add(task)
@@ -85,7 +94,7 @@ async def _run_collection(database: Database, target_date: str) -> None:
         )
         print(
             f"[local-scheduler] 09:00 collection finished: "
-            f"target={target_date} status={task.status}",
+            f"target={target_date} sources={','.join(source_codes)} status={task.status}",
             flush=True,
         )
 
@@ -135,15 +144,26 @@ async def run_local_scheduler(*, poll_seconds: float | None = None) -> None:
         target_date = (now.date() - timedelta(days=1)).isoformat()
         if now.time() >= COLLECTION_TIME:
             with database.session() as db:
-                collection_started = _task_started_today(
-                    db,
-                    agent_type="source_scan",
-                    target_date=target_date,
-                    local_day=now.date(),
-                )
-            if not collection_started:
+                sources = db.scalars(select(Source).where(Source.enabled.is_(True))).all()
+                daily_codes = [
+                    source.code for source in sources
+                    if source.crawl_interval_minutes >= 1440
+                    and not _task_started_today(db, agent_type="source_scan", target_date=target_date, local_day=now.date(), source_code=source.code)
+                ]
+                interval_codes = []
+                for source in sources:
+                    if source.crawl_interval_minutes >= 1440:
+                        continue
+                    last_run = source.last_run_at
+                    if last_run is not None and last_run.tzinfo is None:
+                        last_run = last_run.replace(tzinfo=timezone.utc)
+                    if last_run is None or now.astimezone(timezone.utc) - last_run.astimezone(timezone.utc) >= timedelta(minutes=source.crawl_interval_minutes):
+                        interval_codes.append(source.code)
+            for collection_date, codes in ((target_date, daily_codes), (now.date().isoformat(), interval_codes)):
+                if not codes:
+                    continue
                 try:
-                    await _run_collection(database, target_date)
+                    await _run_collection(database, collection_date, codes)
                 except Exception as exc:
                     print(
                         f"[local-scheduler] collection error; services stay online: {exc}",

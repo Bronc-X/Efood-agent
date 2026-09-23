@@ -19,7 +19,7 @@ export function OpportunitiesPage({
   agentRuns: AgentRun[];
   onSelect: (opportunity: Opportunity) => void;
   onImport: () => void;
-  onRunAgent: () => void;
+  onRunAgent: (minAmount?: number, maxAmount?: number) => void;
   runningAgent: boolean;
   modelStatus?: OpportunityModelStatus | null;
   onCollectSource?: () => void;
@@ -29,6 +29,9 @@ export function OpportunitiesPage({
   const [collectionStatus, setCollectionStatus] = useState("all");
   const [diligenceStatus, setDiligenceStatus] = useState("all");
   const [expandedDates, setExpandedDates] = useState<string[] | null>(null);
+  const [minAmountWan, setMinAmountWan] = useState("");
+  const [maxAmountWan, setMaxAmountWan] = useState("");
+  const amountRangeValid = !minAmountWan || !maxAmountWan || Number(minAmountWan) <= Number(maxAmountWan);
   const filtered = useMemo(() => opportunities.filter((item) => {
     const matchesQuery = !query || `${item.title}${item.region}${item.external_id}`.toLowerCase().includes(query.toLowerCase());
     return matchesQuery
@@ -59,7 +62,12 @@ export function OpportunitiesPage({
           <small>{latestRun ? `最近任务 ${formatTime(latestRun.created_at)}${latestRun.payload?.target_date ? ` · 目标 ${latestRun.payload.target_date}` : ""}` : "每日 09:00 · 抓取前一日公告和 PDF"}</small>
         </div>
         <div className="agent-console__track" aria-hidden="true"><span /></div>
-        {canCollect ? <button className="button button--primary" type="button" onClick={onRunAgent} disabled={runningAgent}>{runningAgent ? "巡检中" : "立即巡检"}<ArrowRight aria-hidden="true" /></button> : null}
+        {canCollect ? <div className="amount-filter-controls">
+          <label>最低金额（万元）<input aria-label="巡检最低金额（万元）" type="number" min="0" step="0.01" value={minAmountWan} onChange={(event) => setMinAmountWan(event.target.value)} placeholder="不限" /></label>
+          <label>最高金额（万元）<input aria-label="巡检最高金额（万元）" type="number" min="0" step="0.01" value={maxAmountWan} onChange={(event) => setMaxAmountWan(event.target.value)} placeholder="不限" /></label>
+          <button className="button button--primary" type="button" onClick={() => onRunAgent(minAmountWan ? Number(minAmountWan) * 10_000 : undefined, maxAmountWan ? Number(maxAmountWan) * 10_000 : undefined)} disabled={runningAgent || !amountRangeValid}>{runningAgent ? "巡检中" : "按金额巡检"}<ArrowRight aria-hidden="true" /></button>
+          {!amountRangeValid ? <small role="alert">最低金额不能高于最高金额</small> : null}
+        </div> : null}
       </section>
 
       <section className={`model-runtime-card model-runtime-card--${modelStatus?.status ?? "unavailable"}`} aria-label="本地大模型实时状态">

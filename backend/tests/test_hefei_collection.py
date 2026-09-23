@@ -278,6 +278,55 @@ async def test_adapter_reports_local_server_connection_failure_separately():
 
 
 @pytest.mark.asyncio
+async def test_manual_amount_range_skips_outside_amount_before_archiving(tmp_path):
+    module = hefei_module()
+    models = import_module("app.models")
+    database_module = import_module("app.database")
+    storage_module = import_module("app.storage")
+
+    class FakeAdapter:
+        async def list_notices(self, target_date):
+            return [module.HefeiNotice.from_mapping(listing("low")), module.HefeiNotice.from_mapping(listing("high"))]
+
+        async def fetch_detail(self, notice):
+            amount = 5_000_000 if notice.external_id == "low" else 20_000_000
+            return module.HefeiDetail(
+                html_snapshot=f"<main>{notice.title}</main>",
+                text=notice.title,
+                project_number=notice.project_number,
+                tenderer=None,
+                location=None,
+                amount=amount,
+                deadline=None,
+                scope=None,
+                qualification_text="",
+                evaluation_criteria_text="",
+                attachments=[],
+            )
+
+        async def download_pdf(self, attachment):
+            raise AssertionError("No attachment should be downloaded")
+
+    database = database_module.Database(f"sqlite:///{tmp_path / 'amount-filter.db'}")
+    database.create_all()
+    storage = storage_module.LocalObjectStorage(tmp_path / "objects")
+    with database.session() as db:
+        db.add(models.Source(code="hefei", name="合肥", base_url=SITE, enabled=True))
+        db.commit()
+        result = await module.collect_hefei_notices(
+            db,
+            adapter=FakeAdapter(),
+            storage=storage,
+            target_date=TARGET_DATE,
+            min_amount=10_000_000,
+            max_amount=30_000_000,
+        )
+        assert result.amount_filtered == 1
+        assert result.new == 1
+        assert [item.external_id for item in db.scalars(select(models.Opportunity)).all()] == ["high"]
+
+
+@pytest.mark.asyncio
 async def test_collection_persists_every_list_item_and_keeps_partial_failures(tmp_path):
     module = hefei_module()
     models = import_module("app.models")

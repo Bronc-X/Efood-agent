@@ -39,8 +39,6 @@ BUSINESS_KEYWORDS = [
     "景观附属",
     "绿化工程",
 ]
-MINIMUM_AMOUNT = 10_000_000
-
 SourceFetcher = Callable[[str], Awaitable[str]]
 
 
@@ -105,7 +103,8 @@ async def execute_source_scan(
                 base_url=source.base_url,
                 region_keywords=REGION_KEYWORDS,
                 business_keywords=BUSINESS_KEYWORDS,
-                minimum_amount=MINIMUM_AMOUNT,
+                minimum_amount=(task.payload or {}).get("min_amount"),
+                maximum_amount=(task.payload or {}).get("max_amount"),
             )
             _complete_checkpoint(task, "parse")
 
@@ -198,6 +197,8 @@ async def execute_daily_collection(
         db.commit()
         return task
     object_storage = storage or build_object_storage()
+    min_amount = (task.payload or {}).get("min_amount")
+    max_amount = (task.payload or {}).get("max_amount")
     collectors = [
         (
             "hefei",
@@ -206,6 +207,8 @@ async def execute_daily_collection(
                 adapter=hefei_adapter or HefeiAdapter(),
                 storage=object_storage,
                 target_date=target_date,
+                min_amount=min_amount,
+                max_amount=max_amount,
             ),
         ),
         (
@@ -215,6 +218,8 @@ async def execute_daily_collection(
                 adapter=anhui_group_adapter or AnhuiGroupAdapter(),
                 storage=object_storage,
                 target_date=target_date,
+                min_amount=min_amount,
+                max_amount=max_amount,
             ),
         ),
     ]
@@ -231,9 +236,25 @@ async def execute_daily_collection(
                     adapter=adapter,
                     storage=object_storage,
                     target_date=target_date,
+                    min_amount=min_amount,
+                    max_amount=max_amount,
                 ),
             )
         )
+    selected_codes = (task.payload or {}).get("source_codes")
+    if selected_codes is not None:
+        allowed_codes = set(selected_codes)
+        collectors = [item for item in collectors if item[0] in allowed_codes]
+    collectors = [
+        item for item in collectors
+        if (source := db.get(Source, item[0])) is None or source.enabled
+    ]
+    if not collectors:
+        task.status = "completed"
+        task.next_step = None
+        task.result = {"target_date": target_date.isoformat(), "total": 0, "sources": {}, "message": "没有启用的待采集信息源"}
+        db.commit()
+        return task
     task.status = "running"
     task.error = None
     task.next_step = "collect:hefei"
@@ -246,6 +267,10 @@ async def execute_daily_collection(
         try:
             summary = await collect()
             source_results[source_code] = summary.as_dict()
+            source = db.get(Source, source_code)
+            if source is not None:
+                source.last_run_at = datetime.now(timezone.utc)
+                source.health = "attention" if summary.failed else "healthy"
             _complete_checkpoint(task, f"collect:{source_code}")
         except Exception as exc:
             failed_sources.append(source_code)

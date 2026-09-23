@@ -434,6 +434,8 @@ async def collect_regional_notices(
     storage: ObjectStorage,
     target_date: date,
     source_url: str | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
 ) -> CollectionSummary:
     _ensure_source(db, config)
     if source_url is None:
@@ -443,6 +445,8 @@ async def collect_regional_notices(
             storage=storage,
             target_date=target_date,
             source_code=config.code,
+            min_amount=min_amount,
+            max_amount=max_amount,
         )
 
     class ManualUrlAdapter:
@@ -463,6 +467,8 @@ async def collect_regional_notices(
         storage=storage,
         target_date=target_date,
         source_code=config.code,
+        min_amount=min_amount,
+        max_amount=max_amount,
     )
 
 

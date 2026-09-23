@@ -6,7 +6,6 @@ import re
 import socket
 import time
 from dataclasses import dataclass
-from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -22,7 +21,7 @@ class UnsafeSourceUrl(ValueError):
 @dataclass(slots=True)
 class NoticeCandidate:
     title: str
-    amount: float
+    amount: float | None
     url: str
 
 
@@ -86,7 +85,8 @@ def extract_notice_candidates(
     base_url: str,
     region_keywords: list[str],
     business_keywords: list[str],
-    minimum_amount: float,
+    minimum_amount: float | None = None,
+    maximum_amount: float | None = None,
 ) -> list[NoticeCandidate]:
     validate_public_source_url(base_url)
     soup = BeautifulSoup(html, "html.parser")
@@ -102,7 +102,7 @@ def extract_notice_candidates(
         if not any(keyword in title for keyword in business_keywords):
             continue
         amount = extract_amount(title)
-        if amount is None or amount < minimum_amount:
+        if not amount_matches(amount, minimum_amount, maximum_amount):
             continue
         url = urljoin(base_url, str(anchor["href"]))
         validate_public_source_url(url)
@@ -111,6 +111,19 @@ def extract_notice_candidates(
         seen_urls.add(url)
         results.append(NoticeCandidate(title=title, amount=amount, url=url))
     return results
+
+
+def amount_matches(
+    amount: float | None,
+    minimum_amount: float | None,
+    maximum_amount: float | None,
+) -> bool:
+    # Missing amounts remain visible so a collector can verify them manually.
+    if amount is None:
+        return True
+    return (minimum_amount is None or amount >= minimum_amount) and (
+        maximum_amount is None or amount <= maximum_amount
+    )
 
 
 def extract_amount(text: str) -> float | None:
@@ -134,7 +147,6 @@ class ModelRouter:
         "embedding",
         "reranking",
         "qualification",
-        "financial",
         "deduplication",
     }
 
@@ -146,7 +158,7 @@ class ModelRouter:
         local_model: str = "local-rules-and-retrieval",
     ) -> None:
         self.external_endpoint = external_endpoint
-        self.external_model = external_model or "enterprise-model"
+        self.external_model = external_model
         self.local_model = local_model
 
     def choose(self, *, task: str, data_classification: str) -> ModelRoute:
@@ -164,7 +176,7 @@ class ModelRouter:
                 model=self.local_model,
                 reason="deterministic_or_local_task",
             )
-        if self.external_endpoint:
+        if self.external_endpoint and self.external_model:
             return ModelRoute(
                 route="external",
                 provider="enterprise-api",
@@ -238,7 +250,6 @@ class ModelGateway:
         data_classification: str,
         tender_text: str,
         sent_fields: list[str],
-        local_fallback: Callable[[], str],
     ) -> ModelExecution:
         route = self.router.choose(
             task=task,
@@ -247,13 +258,17 @@ class ModelGateway:
         started = time.perf_counter()
         try:
             if route.route == "local":
-                content = local_fallback()
-            else:
-                content = self._execute_external(
-                    route=route,
-                    task_instruction=task_instruction,
-                    tender_text=tender_text,
-                )
+                messages = {
+                    "restricted_data": "受限数据不允许调用外部模型",
+                    "deterministic_or_local_task": "该任务必须由本地确定性服务执行",
+                    "external_gateway_unavailable": "外部模型网关未配置",
+                }
+                raise ValueError(messages.get(route.reason, "模型任务没有可用执行路由"))
+            content = self._execute_external(
+                route=route,
+                task_instruction=task_instruction,
+                tender_text=tender_text,
+            )
             if not content.strip():
                 raise ValueError("模型返回内容为空")
         except ModelGatewayError:
@@ -299,6 +314,8 @@ class ModelGateway:
         endpoint = self.router.external_endpoint
         if not endpoint:
             raise ValueError("外部模型网关地址未配置")
+        if not self.api_key:
+            raise ValueError("外部模型网关 API Key 未配置")
         url = _chat_completions_url(endpoint)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -413,14 +430,6 @@ def parse_qualification_analysis(content: str) -> dict:
             raise ValueError("资格匹配建议缺少 requirement、evidence_name 或 reason")
         matches.append({field: str(value).strip() for field, value in values.items()})
     return {"matches": matches}
-
-
-def parse_financial_risk_analysis(content: str) -> dict:
-    payload = parse_json_object(content)
-    return {
-        "risk_factors": _string_list(payload, "risk_factors"),
-        "parameter_suggestions": _string_list(payload, "parameter_suggestions"),
-    }
 
 
 def parse_project_package_analysis(content: str) -> dict:

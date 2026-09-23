@@ -27,6 +27,8 @@ export interface ModelGatewayStatus {
   configured: boolean;
   endpoint: string | null;
   model: string | null;
+  data_classification?: string;
+  external_calls_enabled?: boolean;
 }
 
 export interface OpportunityModelStatus extends ModelGatewayStatus {
@@ -37,27 +39,6 @@ export interface OpportunityModelStatus extends ModelGatewayStatus {
   last_call_success: boolean | null;
   last_route: string | null;
   last_purpose: string | null;
-}
-
-export interface FinancialScenario {
-  probability: number;
-  expected_net_value: number;
-  bid_roi: number;
-}
-
-export interface FinancialAssessment {
-  status?: string;
-  recommendation?: string;
-  contribution_profit?: number;
-  project_margin?: number;
-  minimum_margin?: number;
-  missing_fields?: string[];
-  scenarios?: Record<string, FinancialScenario>;
-  inputs?: Record<string, number>;
-  ai_risk_analysis?: {
-    risk_factors: string[];
-    parameter_suggestions: string[];
-  };
 }
 
 export interface DocumentVersion {
@@ -109,7 +90,6 @@ export interface Opportunity {
   notice_version: number;
   notice_files?: OpportunityAttachment[];
   qualification: { overall: string; items: QualificationItem[] };
-  financial: FinancialAssessment;
   ai_analysis?: NoticeAiAnalysis;
   review_issues: Array<Record<string, unknown>>;
   current_version: DocumentVersion | null;

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from io import BytesIO
 
 from docx import Document
@@ -35,7 +36,7 @@ def audit(
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        detail=detail or {},
+        detail=redact_audit_payload(detail or {}),
     )
     db.add(event)
     return event
@@ -82,24 +83,62 @@ def record_model_call(
         output_hash=digest(output_data),
         success=success,
         latency_ms=latency_ms,
-        error=error,
+        error=redact_sensitive_text(error),
     )
     db.add(call)
     return call
 
 
-def build_local_review_issues(content: str) -> list[dict]:
-    issues = []
-    if "[待确认]" in content:
-        issues.append(
-            {
-                "severity": "warning",
-                "title": "存在待确认材料",
-                "location": "证据与附件",
-                "status": "open",
-            }
-        )
-    return issues
+SENSITIVE_FIELD_MARKERS = (
+    "api_key",
+    "apikey",
+    "authorization",
+    "password",
+    "secret",
+    "token",
+)
+PROMPT_FIELD_MARKERS = (
+    "prompt",
+    "task_instruction",
+    "tender_text",
+    "document_content",
+    "full_input",
+    "messages",
+)
+SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"),
+    re.compile(r"(?i)((?:api[_-]?key|authorization|password|secret|token)\s*[:=]\s*)[^\s,;]+"),
+)
+
+
+def redact_audit_payload(value: object) -> object:
+    if isinstance(value, dict):
+        sanitized: dict = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key)
+            normalized = key.lower()
+            if any(marker in normalized for marker in SENSITIVE_FIELD_MARKERS):
+                sanitized[key] = "[已脱敏]"
+            elif any(marker in normalized for marker in PROMPT_FIELD_MARKERS):
+                sanitized[key] = "[完整提示词不入审计]"
+            else:
+                sanitized[key] = redact_audit_payload(raw_value)
+        return sanitized
+    if isinstance(value, list):
+        return [redact_audit_payload(item) for item in value]
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    return value
+
+
+def redact_sensitive_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    redacted = value
+    for pattern in SECRET_PATTERNS:
+        redacted = pattern.sub(lambda match: f"{match.group(1)}[已脱敏]" if match.groups() else "[已脱敏]", redacted)
+    return redacted
 
 
 def parse_review_issues(content: str) -> list[dict]:
@@ -215,7 +254,6 @@ def serialize_opportunity(db: Session, item: Opportunity) -> dict:
             "overall": item.qualification_overall,
             "items": item.qualification_items,
         },
-        "financial": item.financial_assessment,
         "ai_analysis": item.ai_analysis,
         "review_issues": item.review_issues,
         "result_data": item.result_data,
@@ -244,34 +282,6 @@ def serialize_opportunity(db: Session, item: Opportunity) -> dict:
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
     }
-
-
-def build_standard_draft(opportunity: Opportunity, notes: str) -> str:
-    amount = f"{opportunity.amount / 10_000:.2f} 万元"
-    sections = [
-        "一、投标函及投标函附录",
-        "二、法定代表人身份证明及授权委托书",
-        "三、资格审查资料与要求响应矩阵",
-        "四、商务报价与项目成本说明",
-        "五、施工组织设计",
-        "六、工期、质量与安全文明施工保障",
-        "七、项目管理机构、人员与设备配置",
-        "八、绿化养护方案与环境保护措施",
-        "九、类似项目业绩",
-        "十、偏离表及附件索引",
-    ]
-    return "\n".join(
-        [
-            "中徽生态环境有限公司投标文件",
-            f"项目名称：{opportunity.title}",
-            f"项目金额：{amount}",
-            f"编制说明：{notes or '依据招标文件与企业资料库生成'}",
-            "",
-            *sections,
-            "",
-            "[待确认] 具体资质、人员、报价和业绩须由编制人员引用已审核材料。",
-        ]
-    )
 
 
 def create_document_version(

@@ -36,21 +36,6 @@ test("detail page grounds the decision in qualification evidence without financi
         },
       ],
     },
-    financial: {
-      status: "complete",
-      recommendation: "recommend",
-      contribution_profit: 6_580_000,
-      project_margin: 0.23,
-      scenarios: {
-        low: { probability: 0.12, expected_net_value: 609_600, bid_roi: 3.39 },
-        base: { probability: 0.22, expected_net_value: 1_267_600, bid_roi: 7.04 },
-        high: { probability: 0.32, expected_net_value: 1_925_600, bid_roi: 10.7 },
-      },
-      ai_risk_analysis: {
-        risk_factors: ["苗木价格波动"],
-        parameter_suggestions: ["核实养护期成本"],
-      },
-    },
     ai_analysis: {
       summary: "安徽道路绿化项目，金额超过一千万元。",
       qualification_requirements: ["项目负责人资格"],
@@ -119,7 +104,6 @@ test("detail page shows collection failures diligence citations and screening ac
     notice_version: 1,
     notice_files: [{ id: "file-1", original_filename: "招标文件正文.pdf", content_type: "application/pdf", size: 1024, sha256: "a".repeat(64), source_url: "https://ggzy.hefei.gov.cn/file/1", attachment_identifier: "file-1", notice_version: 1, file_category: "tender_document", parse_status: "needs_attention", parsed_pages: [], created_at: "2026-08-25T01:00:00Z" }],
     qualification: { overall: "insufficient_data", items: [] },
-    financial: { recommendation: "needs_data", status: "insufficient_data" },
     review_issues: [],
     current_version: null,
     final_approval: null,

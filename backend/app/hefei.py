@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup, Tag
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents import amount_matches
 from app.models import ApprovalRecord, Opportunity, OpportunityAttachment, Source
 from app.native_http import request_public_url
 from app.services import audit
@@ -136,6 +137,7 @@ class CollectionSummary:
     complete: int = 0
     missing_attachments: int = 0
     failed: int = 0
+    amount_filtered: int = 0
     analysis_opportunity_ids: list[int] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
 
@@ -148,6 +150,7 @@ class CollectionSummary:
             "complete": self.complete,
             "missing_attachments": self.missing_attachments,
             "failed": self.failed,
+            "amount_filtered": self.amount_filtered,
             "analysis_opportunity_ids": self.analysis_opportunity_ids,
             "items": self.items,
         }
@@ -344,12 +347,26 @@ async def collect_hefei_notices(
     storage: ObjectStorage,
     target_date: date,
     source_code: str = "hefei",
+    min_amount: float | None = None,
+    max_amount: float | None = None,
 ) -> CollectionSummary:
     notices = await adapter.list_notices(target_date)
     summary = CollectionSummary(target_date=target_date, total=len(notices))
     source = db.get(Source, source_code)
 
     for notice in notices:
+        prefetched_detail = None
+        if min_amount is not None or max_amount is not None:
+            try:
+                prefetched_detail = await adapter.fetch_detail(notice)
+            except Exception:
+                # The normal path below records detail failures for human recovery.
+                pass
+            if prefetched_detail is not None and not amount_matches(
+                prefetched_detail.amount, min_amount, max_amount
+            ):
+                summary.amount_filtered += 1
+                continue
         item = db.scalar(
             select(Opportunity).where(
                 Opportunity.source_code == source_code,
@@ -374,11 +391,6 @@ async def collect_hefei_notices(
                 due_diligence_status="pending",
                 relevance_verdict="uncertain",
                 screening_review_status="pending",
-                financial_assessment={
-                    "status": "insufficient_data",
-                    "recommendation": "needs_data",
-                    "missing_fields": ["amount", "deadline"],
-                },
             )
             db.add(item)
             db.flush()
@@ -393,7 +405,7 @@ async def collect_hefei_notices(
 
         failures: list[dict[str, str]] = []
         try:
-            detail = await adapter.fetch_detail(notice)
+            detail = prefetched_detail or await adapter.fetch_detail(notice)
         except Exception as exc:
             item.collection_status = "detail_failed"
             failures.append({"stage": "detail", "reason": _error_text(exc)})

@@ -82,6 +82,10 @@ export function diligenceLabel(value?: string) {
   return { pending: "待尽调", running: "处理中", completed: "已完成", needs_attention: "需人工关注", failed: "分析失败" }[value ?? ""] ?? "待尽调";
 }
 
+export function relevanceLabel(value?: string) {
+  return { matched: "相关", not_matched: "不相关", uncertain: "待核对" }[value ?? ""] ?? "待核对";
+}
+
 function qualificationLabel(status: string) {
   return {
     met: "资质满足",

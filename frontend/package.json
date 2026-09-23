@@ -7,7 +7,8 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "test": "vitest run",
-    "test:baseline": "vitest run src/__tests__/dashboard-page.test.tsx src/__tests__/dashboard-layout-baseline.test.ts src/__tests__/evidence-management.test.tsx src/__tests__/evidence-folder-layout.test.ts src/__tests__/api-client.test.ts && (cd ../backend && ../.venv/bin/pytest -q tests/test_api.py -k 'enterprise_evidence_deletes_one_attachment_but_keeps_record_and_other_files or enterprise_evidence_delete_requires_admin_and_removes_record_files_and_tasks') && npm run build",
+    "test:audit-baseline": "vitest run src/__tests__/audit-page.test.tsx src/__tests__/audit-layout-baseline.test.ts",
+    "test:baseline": "npm run test:audit-baseline && vitest run src/__tests__/dashboard-page.test.tsx src/__tests__/dashboard-layout-baseline.test.ts src/__tests__/evidence-management.test.tsx src/__tests__/evidence-folder-layout.test.ts src/__tests__/api-client.test.ts && node ../scripts/run-backend-baseline.mjs && npm run build",
     "test:watch": "vitest"
   },
   "dependencies": {
@@ -15,8 +16,7 @@
     "@fontsource/noto-serif-sc": "^5.2.8",
     "lucide-react": "^0.468.0",
     "react": "^19.1.1",
-    "react-dom": "^19.1.1",
-    "react-router-dom": "^7.8.0"
+    "react-dom": "^19.1.1"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.6.4",

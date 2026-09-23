@@ -20,6 +20,7 @@ test("manual notice intake uploads files and declares the skipped workflow stage
   await user.upload(screen.getByLabelText("招标公告文件"), files);
   await user.type(screen.getByLabelText("公告标题"), "合肥市公园景观提升工程");
   await user.type(screen.getByLabelText("公告编号"), "MANUAL-001");
+  await user.type(screen.getByLabelText("金额（万元）"), "350");
   await user.click(screen.getByRole("button", { name: "上传并进入材料确定" }));
 
   expect(onSubmit).toHaveBeenCalledOnce();

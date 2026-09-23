@@ -33,4 +33,12 @@ docker compose --env-file .env.example config --quiet
 cd frontend && npm run test:baseline
 ```
 
+修改审计记录页面、审计交互或审计样式时，改动前后都必须运行：
+
+```bash
+cd frontend && npm run test:audit-baseline
+```
+
+总基线 `npm run test:baseline` 已包含审计基线，提交前仍需执行总基线和前端完整测试。
+
 提交前确认 `git status` 中没有 `.env`、数据库、附件、日志、截图、依赖或构建目录。

@@ -9,17 +9,23 @@ export function SourceCollectionDialog({
   busy,
 }: {
   onClose: () => void;
-  onSubmit: (payload: { source_url: string; target_date?: string }) => void;
+  onSubmit: (payload: { source_url: string; target_date?: string; min_amount?: number; max_amount?: number }) => void;
   busy: boolean;
 }) {
   const [sourceUrl, setSourceUrl] = useState(DEFAULT_SOURCE);
   const [targetDate, setTargetDate] = useState("");
+  const [minAmountWan, setMinAmountWan] = useState("");
+  const [maxAmountWan, setMaxAmountWan] = useState("");
+  const amountRangeValid = !minAmountWan || !maxAmountWan || Number(minAmountWan) <= Number(maxAmountWan);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!amountRangeValid) return;
     onSubmit({
       source_url: sourceUrl.trim(),
       ...(targetDate ? { target_date: targetDate } : {}),
+      ...(minAmountWan ? { min_amount: Number(minAmountWan) * 10_000 } : {}),
+      ...(maxAmountWan ? { max_amount: Number(maxAmountWan) * 10_000 } : {}),
     });
   }
 
@@ -39,9 +45,15 @@ export function SourceCollectionDialog({
             <span className="source-url-field"><Link2 aria-hidden="true" /><input aria-label="招标信息抓取信源" type="url" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} required /></span>
           </label>
           <label className="field-label">抓取日期（选填）<input aria-label="抓取日期" type="date" value={targetDate} onChange={(event) => setTargetDate(event.target.value)} /><small>详情链接自动采用链接中的发布日期；栏目链接留空时默认抓取前一天。</small></label>
+          <div className="amount-filter-controls">
+            <label>最低金额（万元）<input aria-label="信源最低金额（万元）" type="number" min="0" step="0.01" value={minAmountWan} onChange={(event) => setMinAmountWan(event.target.value)} placeholder="不限" /></label>
+            <label>最高金额（万元）<input aria-label="信源最高金额（万元）" type="number" min="0" step="0.01" value={maxAmountWan} onChange={(event) => setMaxAmountWan(event.target.value)} placeholder="不限" /></label>
+          </div>
+          {!amountRangeValid ? <small role="alert">最低金额不能高于最高金额</small> : null}
+          <p className="ops-form-note">金额未解析的公告仍会保留，供内勤核验。</p>
           <footer>
             <button className="button button--secondary" type="button" onClick={onClose}>取消</button>
-            <button className="button button--primary" type="submit" disabled={busy}><Radar aria-hidden="true" />{busy ? "正在抓取" : "抓取并加入机会中心"}</button>
+            <button className="button button--primary" type="submit" disabled={busy || !amountRangeValid}><Radar aria-hidden="true" />{busy ? "正在抓取" : "抓取并加入机会中心"}</button>
           </footer>
         </form>
       </section>

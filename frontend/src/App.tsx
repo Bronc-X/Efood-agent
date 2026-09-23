@@ -116,10 +116,10 @@ export default function App() {
     finally { setLoading(false); }
   }
 
-  async function runAgent(targetDate?: string) {
+  async function runAgent(targetDate?: string, minAmount?: number, maxAmount?: number) {
     setBusy(true);
     try {
-      const run = await client.runSourceAgent(targetDate);
+      const run = await client.runSourceAgent(targetDate, minAmount, maxAmount);
       if (run.status === "failed") {
         showError(new Error(`巡检失败，已转入人工待办${run.error ? `：${run.error}` : ""}`));
       } else if (["queued", "running"].includes(run.status)) {
@@ -145,7 +145,17 @@ export default function App() {
 
   async function resumeAgent(taskId: string) {
     setBusy(true);
-    try { await client.resumeAgentRun(taskId); showSuccess("Agent 已从检查点恢复"); await loadWorkspace(); }
+    try {
+      const run = await client.resumeAgentRun(taskId);
+      if (run.status === "failed") {
+        showError(new Error(`恢复失败，已保留人工接管${run.error ? `：${run.error}` : ""}`));
+      } else if (["queued", "running"].includes(run.status)) {
+        showSuccess("Agent 恢复请求已进入队列，将从检查点继续");
+      } else {
+        showSuccess("Agent 已从检查点恢复，等待人工确认结果");
+      }
+      await loadWorkspace();
+    }
     catch (error) { showError(error); }
     finally { setBusy(false); }
   }
@@ -216,7 +226,7 @@ export default function App() {
     finally { setBusy(false); }
   }
 
-  async function submitSourceCollection(payload: { source_url: string; target_date?: string }) {
+  async function submitSourceCollection(payload: { source_url: string; target_date?: string; min_amount?: number; max_amount?: number }) {
     setBusy(true);
     try {
       const run = await client.collectOpportunitySource(payload);
@@ -226,6 +236,17 @@ export default function App() {
       await loadWorkspace();
     } catch (error) { showError(error); }
     finally { setBusy(false); }
+  }
+
+  async function updateSourceSettings(code: string, enabled: boolean, interval: 30 | 60 | 120 | 1440) {
+    await client.updateSourceSettings(code, enabled, interval);
+    await loadWorkspace();
+  }
+
+  async function collectConfiguredUrl(url: string) {
+    const run = await client.collectOpportunitySource({ source_url: url });
+    await loadWorkspace();
+    return run;
   }
 
   async function submitQualificationEntries(entries: QualificationSubmission[]) {
@@ -350,6 +371,187 @@ export default function App() {
     finally { setBusy(false); }
   }
 
+  async function downloadBidDocumentFromWorkbench(item: Opportunity) {
+    setBusy(true);
+    try {
+      const blob = await client.downloadBidDocument(item.id);
+      const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = `中徽投标文件-${item.id}.docx`; anchor.click(); URL.revokeObjectURL(url);
+      showSuccess("投标文件已导出");
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function uploadBackgroundFilesFromWorkbench(
+    item: Opportunity,
+    category: "tender_document" | "drawings" | "bill_of_quantities" | "site_survey_photos" | "construction_organization_requirements" | "other",
+    files: File[],
+  ) {
+    setBusy(true);
+    try {
+      const updated = await client.uploadOpportunityBackgroundFiles(item.id, category, files);
+      showSuccess(`已归档 ${files.length} 份项目背景资料`);
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function startConstructionDraftFromWorkbench(item: Opportunity, guidance: string) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "draft", {
+        notes: guidance.trim() || "请依据已归档施工组织设计编制要求生成项目施工组织设计。",
+      });
+      showSuccess("AI 已完成施工组织设计初稿编制，项目已进入 AI 审查");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function confirmMaterialsFromWorkbench(item: Opportunity) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "materials/confirm");
+      showSuccess("项目背景资料已确认，项目已进入施工组织设计编制");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function reopenMaterialsFromWorkbench(item: Opportunity) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "materials/reopen");
+      showSuccess("项目已退回项目背景资料，可补充或调整资料后再次编制");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function startReviewFromWorkbench(item: Opportunity, rules: string) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "review", {
+        roles: ["site_technical_lead", "evaluation_expert"],
+        rules: rules.trim(),
+      });
+      showSuccess("AI审查已完成，结果已进入人工复核");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function submitHumanReviewFromWorkbench(
+    item: Opportunity,
+    action: "approve" | "revise" | "reject",
+    remarks: string,
+    files: File[],
+  ) {
+    setBusy(true);
+    try {
+      const updated = await client.submitHumanReview(item.id, action, remarks, files);
+      showSuccess(action === "approve" ? "人工审核已通过，项目进入人工上传" : "人工审核意见与文件已归档，项目已退回施工组织设计编制");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function archiveSubmittedFromWorkbench(item: Opportunity) {
+    setBusy(true);
+    try {
+      const delivered = await client.postOpportunityAction(item.id, "mark-uploaded", {
+        delivery_channel: "email",
+        email_delivered: true,
+        bid_submitted: true,
+      });
+      showSuccess("邮箱投递已登记，项目已归档到已投项目");
+      await loadWorkspace();
+      return delivered;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function archiveFollowableFromWorkbench(item: Opportunity) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "archive");
+      showSuccess("项目已归档，可在“存档”中查看");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function updateDiscoveryFromWorkbench(
+    item: Opportunity,
+    payload: { title: string; region: string; amount: number | null; deadline: string | null },
+  ) {
+    setBusy(true);
+    try {
+      const updated = await client.updateScreeningDetails(item.id, payload);
+      showSuccess("发现机会已按人工信息更新");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function reviewDiscoveryFromWorkbench(
+    item: Opportunity,
+    action: "follow_up" | "ignore",
+    reason: string,
+  ) {
+    setBusy(true);
+    try {
+      const updated = await client.screeningReview(item.id, { action, reason });
+      showSuccess(action === "follow_up" ? "项目已进入可跟进项目" : "项目已归档");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
+  async function recordResultFromWorkbench(item: Opportunity, payload: { result: string; actual_cost: number | null; actual_revenue: number | null; payment_days: number | null }) {
+    setBusy(true);
+    try {
+      const updated = await client.postOpportunityAction(item.id, "result", payload);
+      showSuccess("投标结果已保存，项目状态与审计台账已更新");
+      await loadWorkspace();
+      return updated;
+    } catch (error) {
+      showError(error);
+      throw error;
+    } finally { setBusy(false); }
+  }
+
   function showError(error: unknown) { setNotice({ type: "error", text: error instanceof Error ? error.message : "操作失败" }); }
   function showSuccess(text: string) { setNotice({ type: "success", text }); }
 
@@ -359,15 +561,15 @@ export default function App() {
   const pageContent = selected ? (
     <OpportunityDetail opportunity={selected} role={user.role} onBack={() => setSelected(null)} onAction={handleDetailAction} onDownloadNotice={(attachmentId, filename) => downloadOpportunityFile(selected, attachmentId, filename)} busy={busy} />
   ) : page === "dashboard" && dashboard ? (
-    <DashboardPage data={dashboard} onSelect={selectOpportunity} />
+    <DashboardPage data={dashboard} onSelect={selectOpportunity} onDownloadBidDocument={downloadBidDocumentFromWorkbench} onDownloadOpportunityFile={downloadOpportunityFile} onUploadBackgroundFiles={uploadBackgroundFilesFromWorkbench} onConfirmMaterials={confirmMaterialsFromWorkbench} onReopenMaterials={reopenMaterialsFromWorkbench} onStartConstructionDraft={startConstructionDraftFromWorkbench} onStartReview={startReviewFromWorkbench} onSubmitHumanReview={submitHumanReviewFromWorkbench} onArchiveSubmitted={archiveSubmittedFromWorkbench} onArchiveFollowable={archiveFollowableFromWorkbench} onUpdateDiscovery={updateDiscoveryFromWorkbench} onReviewDiscovery={reviewDiscoveryFromWorkbench} onRecordResult={recordResultFromWorkbench} />
   ) : page === "opportunities" ? (
-    <OpportunitiesPage opportunities={opportunities} role={user.role} agentRuns={runs} modelStatus={opportunityModelStatus} onSelect={selectOpportunity} onImport={() => setShowImport(true)} onCollectSource={() => setShowSourceCollection(true)} onRunAgent={() => runAgent()} runningAgent={busy} />
+    <OpportunitiesPage opportunities={opportunities} role={user.role} agentRuns={runs} modelStatus={opportunityModelStatus} onSelect={selectOpportunity} onImport={() => setShowImport(true)} onCollectSource={() => setShowSourceCollection(true)} onRunAgent={(minAmount, maxAmount) => runAgent(undefined, minAmount, maxAmount)} runningAgent={busy} />
   ) : page === "evidence" ? (
     <EvidencePage evidence={evidence} role={user.role} onCreate={() => setEvidenceDialog("new")} onEdit={setEvidenceDialog} onCreateStructured={(category) => setEnterpriseRecordDialog({ category, item: null })} onEditStructured={(category, item) => setEnterpriseRecordDialog({ category, item })} onCreateQualification={() => setQualificationDialog("new")} onEditQualification={setQualificationDialog} onCreateProject={(archiveCategory) => setProjectDialog({ archiveCategory, item: null })} onEditProject={(item) => setProjectDialog({ archiveCategory: normalizeProjectArchiveCategory(item.metadata?.project?.archive_category), item })} onDownload={downloadEvidence} onDelete={deleteEvidence} onDeleteAttachment={deleteEvidenceAttachment} />
   ) : page === "operations" ? (
-    <OperationsPage sources={sources} runs={runs} role={user.role} onRun={runAgent} onResume={resumeAgent} running={busy} />
+    <OperationsPage sources={sources} opportunities={opportunities} runs={runs} role={user.role} onRun={runAgent} onResume={resumeAgent} onUpdateSource={user.role === "admin" ? updateSourceSettings : undefined} onCollectSource={user.role === "admin" ? collectConfiguredUrl : undefined} running={busy} gateway={gatewayStatus} onTestGateway={user.role === "admin" ? testGateway : undefined} testingGateway={testingGateway} />
   ) : (
-    <AuditPage items={audit} modelCalls={modelCalls} gateway={gatewayStatus} onTestGateway={user.role === "admin" ? testGateway : undefined} testingGateway={testingGateway} />
+    <AuditPage items={audit} modelCalls={modelCalls} gateway={gatewayStatus} />
   );
 
   return (

@@ -13,50 +13,6 @@ def domain():
         pytest.fail(f"domain services are not implemented: {exc}")
 
 
-def test_financial_assessment_calculates_three_scenarios_without_hiding_inputs():
-    services = domain()
-
-    result = services.calculate_financial_assessment(
-        contract_revenue=10_000_000,
-        tax=900_000,
-        direct_cost=6_000_000,
-        management_cost=500_000,
-        bond_and_financing_cost=100_000,
-        risk_reserve=200_000,
-        bid_cost=100_000,
-        probabilities={"low": 0.1, "base": 0.2, "high": 0.3},
-        minimum_margin=0.2,
-    )
-
-    assert result.status == "complete"
-    assert result.contribution_profit == 2_300_000
-    assert result.project_margin == pytest.approx(0.23)
-    assert result.scenarios["base"].expected_net_value == 360_000
-    assert result.scenarios["base"].bid_roi == pytest.approx(3.6)
-    assert result.recommendation == "recommend"
-    assert result.inputs["base_probability"] == 0.2
-
-
-def test_financial_assessment_refuses_to_recommend_when_critical_data_is_missing():
-    services = domain()
-
-    result = services.calculate_financial_assessment(
-        contract_revenue=10_000_000,
-        tax=None,
-        direct_cost=6_000_000,
-        management_cost=500_000,
-        bond_and_financing_cost=100_000,
-        risk_reserve=200_000,
-        bid_cost=100_000,
-        probabilities={"low": 0.1, "base": 0.2, "high": 0.3},
-        minimum_margin=0.2,
-    )
-
-    assert result.status == "insufficient_data"
-    assert result.recommendation == "needs_data"
-    assert "tax" in result.missing_fields
-
-
 def test_qualification_assessment_distinguishes_failure_from_missing_evidence():
     services = domain()
     today = date.today()

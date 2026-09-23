@@ -29,7 +29,6 @@ function opportunity(overrides: Partial<Opportunity>): Opportunity {
     status: "discovered",
     notice_version: 1,
     qualification: { overall: "met", items: [] },
-    financial: { recommendation: "needs_data", status: "insufficient_data" },
     review_issues: [],
     current_version: null,
     final_approval: null,
@@ -54,9 +53,19 @@ test("opportunity center owns both source-agent search and manual notice intake"
   );
 
   expect(screen.getByText("检索 Agent")).toBeVisible();
-  expect(screen.getByRole("button", { name: "立即巡检" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "按金额巡检" })).toBeVisible();
   expect(screen.getByRole("button", { name: /人工上传招标公告/ })).toBeVisible();
   expect(screen.getByRole("button", { name: /添加抓取信源/ })).toBeVisible();
+});
+
+test("manual scan sends the selected amount range in yuan", async () => {
+  const user = userEvent.setup();
+  const onRunAgent = vi.fn();
+  render(<OpportunitiesPage opportunities={[]} role="collector" agentRuns={[]} onSelect={vi.fn()} onImport={vi.fn()} onRunAgent={onRunAgent} runningAgent={false} />);
+  await user.type(screen.getByLabelText("巡检最低金额（万元）"), "350");
+  await user.type(screen.getByLabelText("巡检最高金额（万元）"), "800");
+  await user.click(screen.getByRole("button", { name: "按金额巡检" }));
+  expect(onRunAgent).toHaveBeenCalledWith(3_500_000, 8_000_000);
 });
 
 
