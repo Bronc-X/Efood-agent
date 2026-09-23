@@ -19,10 +19,14 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     beat_schedule={
-        "daily-hefei-previous-day-collection": {
+        "daily-public-source-previous-day-collection": {
             "task": "agents.scan_sources",
             "schedule": crontab(hour=9, minute=0),
-            "args": ("daily",),
+            "args": ("daily_collect",),
+        },
+        "daily-opportunity-due-diligence": {
+            "task": "agents.run_due_diligence",
+            "schedule": crontab(hour=9, minute=10),
         },
     },
 )

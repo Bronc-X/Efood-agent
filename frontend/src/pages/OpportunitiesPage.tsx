@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, Bot, ChevronDown, FileUp, Search } from "lucide-react";
-import type { AgentRun, Opportunity, Role } from "../types";
+import { Activity, ArrowRight, Bot, ChevronDown, FileUp, Link2, Search } from "lucide-react";
+import type { AgentRun, Opportunity, OpportunityModelStatus, Role } from "../types";
 import { OpportunityTable } from "../components/OpportunityTable";
 
 export function OpportunitiesPage({
@@ -11,6 +11,8 @@ export function OpportunitiesPage({
   onImport,
   onRunAgent,
   runningAgent,
+  modelStatus,
+  onCollectSource,
 }: {
   opportunities: Opportunity[];
   role: Role;
@@ -19,11 +21,12 @@ export function OpportunitiesPage({
   onImport: () => void;
   onRunAgent: () => void;
   runningAgent: boolean;
+  modelStatus?: OpportunityModelStatus | null;
+  onCollectSource?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
   const [collectionStatus, setCollectionStatus] = useState("all");
-  const [relevance, setRelevance] = useState("all");
   const [diligenceStatus, setDiligenceStatus] = useState("all");
   const [expandedDates, setExpandedDates] = useState<string[] | null>(null);
   const filtered = useMemo(() => opportunities.filter((item) => {
@@ -31,9 +34,8 @@ export function OpportunitiesPage({
     return matchesQuery
       && (status === "all" || item.status === status)
       && (collectionStatus === "all" || item.collection_status === collectionStatus)
-      && (relevance === "all" || item.relevance_verdict === relevance)
       && (diligenceStatus === "all" || item.due_diligence_status === diligenceStatus);
-  }), [opportunities, query, status, collectionStatus, relevance, diligenceStatus]);
+  }), [opportunities, query, status, collectionStatus, diligenceStatus]);
   const groups = useMemo(() => groupByPublicationDate(filtered), [filtered]);
   const newestDate = groups[0]?.key;
   const latestRun = agentRuns.find((run) => run.agent_type === "source_scan");
@@ -43,7 +45,7 @@ export function OpportunitiesPage({
     <main className="workspace-page">
       <header className="page-heading">
         <div><p className="page-kicker">OPPORTUNITY REGISTER</p><h1>机会中心</h1></div>
-        {canCollect ? <button className="button button--primary" type="button" onClick={onImport}><FileUp aria-hidden="true" />人工上传招标公告</button> : null}
+        {canCollect ? <div className="page-heading__actions"><button className="button button--secondary" type="button" onClick={onCollectSource}><Link2 aria-hidden="true" />添加抓取信源</button><button className="button button--primary" type="button" onClick={onImport}><FileUp aria-hidden="true" />人工上传招标公告</button></div> : null}
       </header>
 
       <section className="agent-console agent-console--opportunities">
@@ -54,16 +56,21 @@ export function OpportunitiesPage({
         <div className="agent-console__copy">
           <span>检索 Agent</span>
           <strong>{runningAgent ? "正在巡检公开来源" : latestRun ? agentStatus(latestRun.status) : "等待首次巡检"}</strong>
-          <small>{latestRun ? `最近任务 ${formatTime(latestRun.created_at)}${latestRun.payload?.target_date ? ` · 目标 ${latestRun.payload.target_date}` : ""}` : "每日 09:00 · 抓取前一日"}</small>
+          <small>{latestRun ? `最近任务 ${formatTime(latestRun.created_at)}${latestRun.payload?.target_date ? ` · 目标 ${latestRun.payload.target_date}` : ""}` : "每日 09:00 · 抓取前一日公告和 PDF"}</small>
         </div>
         <div className="agent-console__track" aria-hidden="true"><span /></div>
         {canCollect ? <button className="button button--primary" type="button" onClick={onRunAgent} disabled={runningAgent}>{runningAgent ? "巡检中" : "立即巡检"}<ArrowRight aria-hidden="true" /></button> : null}
       </section>
 
+      <section className={`model-runtime-card model-runtime-card--${modelStatus?.status ?? "unavailable"}`} aria-label="本地大模型实时状态">
+        <div className="model-runtime-card__icon"><Activity aria-hidden="true" /><span /></div>
+        <div><span>企业资料匹配模型</span><strong>{modelRuntimeLabel(modelStatus?.status)}</strong><small>{modelRuntimeDetail(modelStatus)}</small></div>
+        <div className="model-runtime-card__schedule"><span>自动尽调</span><strong>每日 09:10</strong><small>资质 · 业绩 · 荣誉 · 人员 · 其它资料</small></div>
+      </section>
+
       <div className="filter-bar">
         <label className="search-field"><Search aria-hidden="true" /><span className="sr-only">搜索机会</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="项目、地区或公告编号" /></label>
         <label><span className="sr-only">采集状态</span><select aria-label="采集状态" value={collectionStatus} onChange={(event) => setCollectionStatus(event.target.value)}><option value="all">全部采集状态</option><option value="complete">采集完整</option><option value="missing_tender_pdf">缺招标文件</option><option value="detail_failed">详情失败</option><option value="download_failed">下载失败</option><option value="collecting">采集中</option></select></label>
-        <label><span className="sr-only">相关性</span><select aria-label="相关性" value={relevance} onChange={(event) => setRelevance(event.target.value)}><option value="all">全部相关性</option><option value="matched">匹配</option><option value="not_matched">不匹配</option><option value="uncertain">不确定</option></select></label>
         <label><span className="sr-only">尽调状态</span><select aria-label="尽调状态" value={diligenceStatus} onChange={(event) => setDiligenceStatus(event.target.value)}><option value="all">全部尽调状态</option><option value="pending">待处理</option><option value="running">处理中</option><option value="completed">已完成</option><option value="needs_attention">需关注</option><option value="failed">分析失败</option></select></label>
         <label><span className="sr-only">流程状态</span><select aria-label="流程状态" value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">全部流程状态</option><option value="discovered">待内勤确认</option><option value="needs_data">资料待补</option><option value="ready_for_decision">待负责人决策</option><option value="material_confirmation">待材料确认</option><option value="drafting">编制中</option><option value="ai_review">AI审查中</option><option value="final_review">待最终审核</option><option value="ready_to_upload">待人工上传</option><option value="submitted">已提交待结果</option><option value="won">已中标</option><option value="lost">未中标</option><option value="archived">已归档</option></select></label>
         <span className="filter-result">{filtered.length} / {opportunities.length}</span>
@@ -95,7 +102,29 @@ function formatTime(value: string) {
 }
 
 function agentStatus(status: string) {
-  return { waiting_human: "巡检完成，等待人工确认", running: "任务运行中", failed: "任务失败，等待处理", queued: "任务排队中" }[status] ?? status;
+  return { waiting_human: "采集完成，等待 09:10 尽调", running: "任务运行中", failed: "任务失败，等待处理", queued: "任务排队中" }[status] ?? status;
+}
+
+function modelRuntimeLabel(status?: OpportunityModelStatus["status"]) {
+  return {
+    running: "正在调用模型匹配",
+    connected: "连接成功",
+    connection_failed: "连接失败",
+    configured_unverified: "配置完成，尚未验证",
+    not_configured: "模型尚未配置",
+    unavailable: "状态暂不可用",
+  }[status ?? "unavailable"];
+}
+
+function modelRuntimeDetail(status?: OpportunityModelStatus | null) {
+  if (!status) return "正在获取模型运行状态";
+  const model = status.model ?? "本地规则引擎";
+  if (status.status === "running") return `${model} · ${status.running_tasks} 个任务处理中`;
+  if (status.status === "configured_unverified") return `${model} · 尚未进行真实连接测试 · 待处理 ${status.pending_opportunities} 条`;
+  if (status.status === "connection_failed") return `${model} · 最近连接验证失败 · 待处理 ${status.pending_opportunities} 条`;
+  if (status.status === "connected" && status.last_call_at) return `${model} · 最近连接 ${formatTime(status.last_call_at)} · 待处理 ${status.pending_opportunities} 条`;
+  if (status.last_call_at) return `${model} · 最近调用 ${formatTime(status.last_call_at)} · 待处理 ${status.pending_opportunities} 条`;
+  return `${model} · 待处理 ${status.pending_opportunities} 条`;
 }
 
 function groupByPublicationDate(opportunities: Opportunity[]) {

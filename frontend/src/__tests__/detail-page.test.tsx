@@ -5,7 +5,7 @@ import type { Opportunity } from "../types";
 afterEach(cleanup);
 
 
-test("detail page grounds the decision in qualification evidence and ROI scenarios", async () => {
+test("detail page grounds the decision in qualification evidence without financial scenarios", async () => {
   let OpportunityDetail: typeof import("../pages/OpportunityDetail").OpportunityDetail;
   try {
     OpportunityDetail = (await import("../pages/OpportunityDetail")).OpportunityDetail;
@@ -76,11 +76,11 @@ test("detail page grounds the decision in qualification evidence and ROI scenari
 
   expect(screen.getByText("市政公用工程施工总承包")).toBeVisible();
   expect(screen.getByText("企业资料库/资质证书")).toBeVisible();
-  expect(screen.getByText("基准情景")).toBeVisible();
-  expect(screen.getByText("126.76 万元")).toBeVisible();
+  expect(screen.queryByText("财务情景")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "调整财务参数" })).not.toBeInTheDocument();
   expect(screen.getByText("安徽道路绿化项目，金额超过一千万元。")).toBeVisible();
   expect(screen.getByText("招标公告第 3 页")).toBeVisible();
-  expect(screen.getByText("苗木价格波动")).toBeVisible();
+  expect(screen.queryByText("苗木价格波动")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "进行投标决策" })).toBeVisible();
 });
 
@@ -106,7 +106,6 @@ test("detail page shows collection failures diligence citations and screening ac
     due_diligence_result: {
       summary: "公告范围涉及道路绿化，金额待解析。",
       project: { project_number: "2026BFAAZ50001", tenderer: "合肥市建设单位" },
-      relevance: { verdict: "uncertain", reasons: [{ rule: "minimum_amount", matched: null, evidence: "金额字段缺失" }] },
       mandatory_qualifications: ["市政公用工程施工总承包二级资质"],
       evidence_matches: [],
       risks: ["存在无法提取文本的招标文件"],

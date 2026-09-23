@@ -39,6 +39,28 @@ test("API client sends the bearer token and surfaces backend errors", async () =
 });
 
 
+test("API client submits a public source URL for opportunity collection", async () => {
+  const { ApiClient } = await import("../lib/api");
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(JSON.stringify({ id: "run-1", status: "waiting_human" }), {
+      status: 201,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+  const payload = {
+    source_url: "https://www.ahggzyjt.com/jiaoyxx/020001/020001003/",
+    target_date: "2026-09-14",
+  };
+
+  await new ApiClient("test-token").collectOpportunitySource(payload);
+
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/api/opportunities/source-collection",
+    expect.objectContaining({ method: "POST", body: JSON.stringify(payload) }),
+  );
+});
+
+
 test("API client sends multiple evidence files in one request", async () => {
   const { ApiClient } = await import("../lib/api");
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(

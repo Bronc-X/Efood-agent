@@ -4,32 +4,20 @@ import { Archive, ArrowRight, X } from "lucide-react";
 
 export function ScreeningReviewDialog({
   action,
-  relevanceVerdict,
   onClose,
   onSubmit,
   busy,
 }: {
   action: "follow_up" | "ignore";
-  relevanceVerdict: string;
   onClose: () => void;
   onSubmit: (payload: { action: "follow_up" | "ignore"; reason: string }) => void;
   busy: boolean;
 }) {
   const [reason, setReason] = useState("");
-  const [error, setError] = useState("");
-  const contrary = relevanceVerdict === "uncertain"
-    || (action === "follow_up" && relevanceVerdict === "not_matched")
-    || (action === "ignore" && relevanceVerdict === "matched");
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const cleaned = reason.trim();
-    if (contrary && !cleaned) {
-      setError("请填写审阅理由");
-      return;
-    }
-    setError("");
-    onSubmit({ action, reason: cleaned });
+    onSubmit({ action, reason: reason.trim() });
   }
 
   const following = action === "follow_up";
@@ -54,10 +42,9 @@ export function ScreeningReviewDialog({
             </div>
           </div>
           <label className="field-label" htmlFor="screening-reason">
-            审阅理由{contrary ? "（必填）" : "（选填）"}
-            <textarea id="screening-reason" aria-label="审阅理由" value={reason} onChange={(event) => setReason(event.target.value)} rows={4} aria-invalid={Boolean(error)} />
+            审阅理由（选填）
+            <textarea id="screening-reason" aria-label="审阅理由" value={reason} onChange={(event) => setReason(event.target.value)} rows={4} />
           </label>
-          {error ? <p className="form-error" role="alert">{error}</p> : null}
           <footer>
             <button className="button button--secondary" type="button" onClick={onClose}>取消</button>
             <button className={following ? "button button--primary" : "button button--danger"} type="submit" disabled={busy}>

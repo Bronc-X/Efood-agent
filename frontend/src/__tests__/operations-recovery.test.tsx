@@ -76,3 +76,29 @@ test("agent operations adopts the latest run target date after runs load", () =>
 
   expect(screen.getByLabelText("目标日期")).toHaveValue("2026-08-24");
 });
+
+
+test("all registered daily sources show the 09:00 schedule", () => {
+  render(
+    <OperationsPage
+      sources={[{
+        code: "maanshan",
+        name: "马鞍山市公共资源交易中心",
+        base_url: "https://zbcg.mas.gov.cn/masggzynew/jyxx/002001/trade_info.html",
+        enabled: true,
+        health: "healthy",
+        last_run_at: null,
+        notice_count: 0,
+        crawl_interval_minutes: 1440,
+      }]}
+      runs={[]}
+      role="collector"
+      onRun={vi.fn()}
+      onResume={vi.fn()}
+      running={false}
+    />,
+  );
+
+  expect(screen.getByText("马鞍山市公共资源交易中心")).toBeVisible();
+  expect(screen.getAllByText("每日 09:00")).toHaveLength(1);
+});
