@@ -3,7 +3,6 @@ name: zhonghui-bid-agent
 x-backend-environment: &backend-environment
   DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-zhonghui}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-zhonghui_bid}
   JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
-  SEED_DEMO: ${SEED_DEMO:-true}
   INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:?set INITIAL_ADMIN_PASSWORD in .env}
   AGENT_EXECUTION_MODE: celery
   CELERY_BROKER_URL: redis://redis:6379/0

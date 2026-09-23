@@ -173,15 +173,6 @@ def execute_project_package_analysis(
             data_classification=data_classification,
             tender_text=json.dumps(input_data, ensure_ascii=False, default=str),
             sent_fields=sent_fields,
-            local_fallback=lambda: json.dumps(
-                {
-                    "summary": "项目资料包已完成本地索引，等待人工核验。",
-                    "project_facts": [],
-                    "missing_items": [],
-                    "citations": [],
-                },
-                ensure_ascii=False,
-            ),
         )
         analysis = parse_project_package_analysis(execution.content)
     except (ModelGatewayError, ValueError) as raw_error:

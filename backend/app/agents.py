@@ -6,7 +6,6 @@ import re
 import socket
 import time
 from dataclasses import dataclass
-from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -144,7 +143,7 @@ class ModelRouter:
         local_model: str = "local-rules-and-retrieval",
     ) -> None:
         self.external_endpoint = external_endpoint
-        self.external_model = external_model or "enterprise-model"
+        self.external_model = external_model or "gpt5.6sol"
         self.local_model = local_model
 
     def choose(self, *, task: str, data_classification: str) -> ModelRoute:
@@ -236,7 +235,6 @@ class ModelGateway:
         data_classification: str,
         tender_text: str,
         sent_fields: list[str],
-        local_fallback: Callable[[], str],
     ) -> ModelExecution:
         route = self.router.choose(
             task=task,
@@ -245,13 +243,17 @@ class ModelGateway:
         started = time.perf_counter()
         try:
             if route.route == "local":
-                content = local_fallback()
-            else:
-                content = self._execute_external(
-                    route=route,
-                    task_instruction=task_instruction,
-                    tender_text=tender_text,
-                )
+                messages = {
+                    "restricted_data": "受限数据不允许调用外部模型",
+                    "deterministic_or_local_task": "该任务必须由本地确定性服务执行",
+                    "external_gateway_unavailable": "外部模型网关未配置",
+                }
+                raise ValueError(messages.get(route.reason, "模型任务没有可用执行路由"))
+            content = self._execute_external(
+                route=route,
+                task_instruction=task_instruction,
+                tender_text=tender_text,
+            )
             if not content.strip():
                 raise ValueError("模型返回内容为空")
         except ModelGatewayError:
@@ -297,10 +299,13 @@ class ModelGateway:
         endpoint = self.router.external_endpoint
         if not endpoint:
             raise ValueError("外部模型网关地址未配置")
+        if not self.api_key:
+            raise ValueError("外部模型网关 API Key 未配置")
         url = _chat_completions_url(endpoint)
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
         with httpx.Client(
             timeout=self.timeout_seconds,
             transport=self.transport,

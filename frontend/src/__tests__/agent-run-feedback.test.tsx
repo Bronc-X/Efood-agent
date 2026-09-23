@@ -75,7 +75,7 @@ test("failed source scans are surfaced as human work instead of success", async 
   const user = userEvent.setup();
   render(<App />);
 
-  await screen.findByRole("heading", { name: "今日作业" });
+  await screen.findByRole("heading", { name: "作业台" });
   await user.click(screen.getAllByRole("button", { name: "机会中心" })[0]);
   await user.click(screen.getByRole("button", { name: "立即巡检" }));
 
@@ -97,7 +97,7 @@ test("queued source scans are reported as queued rather than completed", async (
   });
   render(<App />);
 
-  await screen.findByRole("heading", { name: "今日作业" });
+  await screen.findByRole("heading", { name: "作业台" });
   await user.click(screen.getAllByRole("button", { name: "机会中心" })[0]);
   await user.click(screen.getByRole("button", { name: "立即巡检" }));
 

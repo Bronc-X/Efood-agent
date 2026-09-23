@@ -112,6 +112,40 @@ export class ApiClient {
     return response.blob();
   }
 
+  async uploadOpportunityBackgroundFiles(
+    id: number,
+    fileCategory: "tender_document" | "drawings" | "bill_of_quantities" | "site_survey_photos" | "construction_organization_requirements" | "other",
+    files: File[],
+  ): Promise<Opportunity> {
+    const body = new FormData();
+    body.append("file_category", fileCategory);
+    files.forEach((file) => body.append("file", file));
+    const response = await fetch(`${API_ROOT}/api/opportunities/${id}/background-files`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.token}` },
+      body,
+    });
+    return parseResponse<Opportunity>(response);
+  }
+
+  async submitHumanReview(
+    id: number,
+    action: "approve" | "revise" | "reject",
+    remarks: string,
+    files: File[],
+  ): Promise<Opportunity> {
+    const body = new FormData();
+    body.append("action", action);
+    body.append("remarks", remarks);
+    files.forEach((file) => body.append("file", file));
+    const response = await fetch(`${API_ROOT}/api/opportunities/${id}/human-review`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.token}` },
+      body,
+    });
+    return parseResponse<Opportunity>(response);
+  }
+
   updateFinancialAssessment(id: number, payload: Record<string, unknown>): Promise<Opportunity> {
     return this.request(`/api/opportunities/${id}/financial-assessment`, {
       method: "PUT",
@@ -132,6 +166,16 @@ export class ApiClient {
   ): Promise<Opportunity> {
     return this.request(`/api/opportunities/${id}/screening-review`, {
       method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateScreeningDetails(
+    id: number,
+    payload: { title: string; region: string; amount: number | null; deadline: string | null },
+  ): Promise<Opportunity> {
+    return this.request(`/api/opportunities/${id}/screening-details`, {
+      method: "PUT",
       body: JSON.stringify(payload),
     });
   }

@@ -66,6 +66,29 @@ test("API client sends multiple evidence files in one request", async () => {
 });
 
 
+test("API client uploads project background files with their category", async () => {
+  const { ApiClient } = await import("../lib/api");
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(JSON.stringify({ id: 7, notice_files: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+  const files = [
+    new File(["drawing"], "总平面图.dwg", { type: "application/octet-stream" }),
+    new File(["note"], "图纸说明.txt", { type: "text/plain" }),
+  ];
+
+  await new ApiClient("test-token").uploadOpportunityBackgroundFiles(7, "drawings", files);
+
+  expect(fetchMock.mock.calls[0][0]).toBe("/api/opportunities/7/background-files");
+  const request = fetchMock.mock.calls[0][1];
+  expect(request).toMatchObject({ method: "POST" });
+  expect((request?.body as FormData).get("file_category")).toBe("drawings");
+  expect((request?.body as FormData).getAll("file")).toEqual(files);
+});
+
+
 test("API client creates a project package with one atomic folder request", async () => {
   const { ApiClient } = await import("../lib/api");
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(

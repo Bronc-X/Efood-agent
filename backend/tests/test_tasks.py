@@ -5,7 +5,7 @@ from importlib import import_module
 import pytest
 
 
-def test_celery_beat_only_schedules_previous_day_hefei_collection_at_nine():
+def test_celery_beat_schedules_hourly_incremental_and_daily_full_scan():
     try:
         celery_app = import_module("app.celery_app").celery_app
     except ImportError as exc:
@@ -13,11 +13,18 @@ def test_celery_beat_only_schedules_previous_day_hefei_collection_at_nine():
 
     schedule = celery_app.conf.beat_schedule
 
-    assert set(schedule) == {"daily-hefei-previous-day-collection"}
-    job = schedule["daily-hefei-previous-day-collection"]
-    assert job["task"] == "agents.scan_sources"
-    assert job["args"] == ("daily",)
-    assert str(job["schedule"]) == "<crontab: 0 9 * * * (m/h/dM/MY/d)>"
+    assert set(schedule) == {
+        "hourly-incremental-source-scan",
+        "daily-hefei-full-check",
+    }
+    hourly = schedule["hourly-incremental-source-scan"]
+    daily = schedule["daily-hefei-full-check"]
+    assert hourly["task"] == "agents.scan_sources"
+    assert hourly["args"] == ("incremental",)
+    assert str(hourly["schedule"]) == "<crontab: 0 * * * * (m/h/dM/MY/d)>"
+    assert daily["task"] == "agents.scan_sources"
+    assert daily["args"] == ("daily",)
+    assert str(daily["schedule"]) == "<crontab: 30 2 * * * (m/h/dM/MY/d)>"
 
 
 def test_project_package_parser_is_available_to_the_background_queue():

@@ -21,6 +21,21 @@ class ScreeningReviewRequest(BaseModel):
     reason: str = ""
 
 
+class ScreeningDetailsRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    region: str = Field(min_length=1, max_length=120)
+    amount: float | None = Field(default=None, ge=0)
+    deadline: datetime | None = None
+
+    @field_validator("title", "region")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("不能为空")
+        return cleaned
+
+
 class AgentRunRequest(BaseModel):
     target_date: date | None = None
 
@@ -31,6 +46,15 @@ class FinalDecisionRequest(DecisionRequest):
 
 class DraftRequest(BaseModel):
     notes: str = ""
+
+
+class ReviewRequest(BaseModel):
+    roles: list[Literal["site_technical_lead", "evaluation_expert"]] = Field(
+        default_factory=lambda: ["site_technical_lead", "evaluation_expert"],
+        min_length=1,
+        max_length=2,
+    )
+    rules: str = Field(default="", max_length=12000)
 
 
 class RevisionRequest(BaseModel):
@@ -54,6 +78,11 @@ class ResultRequest(BaseModel):
     actual_cost: float | None = None
     actual_revenue: float | None = None
     payment_days: int | None = None
+
+
+class ManualDeliveryRequest(BaseModel):
+    delivery_channel: Literal["email"] = "email"
+    email_delivered: bool
 
 
 class FinancialAssessmentRequest(BaseModel):

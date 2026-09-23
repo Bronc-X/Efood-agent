@@ -19,9 +19,14 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     beat_schedule={
-        "daily-hefei-previous-day-collection": {
+        "hourly-incremental-source-scan": {
             "task": "agents.scan_sources",
-            "schedule": crontab(hour=9, minute=0),
+            "schedule": crontab(minute=0),
+            "args": ("incremental",),
+        },
+        "daily-hefei-full-check": {
+            "task": "agents.scan_sources",
+            "schedule": crontab(hour=2, minute=30),
             "args": ("daily",),
         },
     },

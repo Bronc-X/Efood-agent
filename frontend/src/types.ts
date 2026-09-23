@@ -27,6 +27,8 @@ export interface ModelGatewayStatus {
   configured: boolean;
   endpoint: string | null;
   model: string | null;
+  data_classification?: string;
+  external_calls_enabled?: boolean;
 }
 
 export interface FinancialScenario {

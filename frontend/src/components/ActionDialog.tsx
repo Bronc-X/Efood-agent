@@ -202,8 +202,8 @@ interface FinancialForm {
 
 function buildFinancialForm(amount: number, current?: FinancialAssessment): FinancialForm {
   const inputs = current?.inputs ?? {};
-  const money = (key: string, fallback = "") => inputs[key] === undefined ? fallback : String(inputs[key] / 10_000);
-  const percent = (key: string, fallback: string) => inputs[key] === undefined ? fallback : String(inputs[key] * 100);
+  const money = (key: string, defaultValue = "") => inputs[key] === undefined ? defaultValue : String(inputs[key] / 10_000);
+  const percent = (key: string, defaultValue: string) => inputs[key] === undefined ? defaultValue : String(inputs[key] * 100);
   return {
     contractRevenue: money("contract_revenue", amount ? String(amount / 10_000) : ""),
     tax: money("tax"),
